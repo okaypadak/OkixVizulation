@@ -8,6 +8,7 @@ pub mod eq_city;
 pub mod ferrofluid;
 pub mod fluid_wave;
 pub mod mandala;
+pub mod milkdrop;
 pub mod neon_rain;
 pub mod orbit_field;
 pub mod particles;

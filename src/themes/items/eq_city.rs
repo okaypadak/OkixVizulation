@@ -1,9 +1,25 @@
 use crate::audio::{AudioFrame, NUM_BARS};
 use crate::shaders::ShaderEngine;
-use crate::themes::{hsl_to_color, ThemeCategory, VisualizerTheme};
+use crate::themes::{hsl_to_color, OrbitCamera, ThemeCategory, VisualizerTheme};
 use macroquad::prelude::*;
 
-pub struct EqualizerCityTheme;
+pub struct EqualizerCityTheme {
+    orbit: OrbitCamera,
+}
+
+impl EqualizerCityTheme {
+    pub fn new() -> Self {
+        Self {
+            orbit: OrbitCamera::new(0.4, 0.52, 16.6),
+        }
+    }
+}
+
+impl Default for EqualizerCityTheme {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl VisualizerTheme for EqualizerCityTheme {
     fn id(&self) -> &'static str {
@@ -19,14 +35,13 @@ impl VisualizerTheme for EqualizerCityTheme {
     }
 
     fn render_custom(&mut self, frame: &AudioFrame, _shader_engine: &ShaderEngine) {
+        let (_, my) = mouse_position();
+        let in_canvas = my > 96.0 && my < screen_height() - 150.0;
+        self.orbit.update(in_canvas);
+
         let t = frame.time;
-        let cam_r = 14.5 - frame.beat * 0.9;
         let cam = Camera3D {
-            position: vec3(
-                (t * 0.22).cos() * cam_r,
-                8.2 + (t * 0.3).sin() * 1.4,
-                (t * 0.22).sin() * cam_r,
-            ),
+            position: self.orbit.position(t * 0.14, -frame.beat * 0.85),
             target: vec3(0.0, 1.5, 0.0),
             up: vec3(0.0, 1.0, 0.0),
             fovy: 52.0_f32.to_radians(),

@@ -1,9 +1,35 @@
 use crate::audio::{AudioFrame, NUM_BARS};
 use crate::shaders::ShaderEngine;
-use crate::themes::{ThemeCategory, VisualizerTheme};
+use crate::themes::{OrbitCamera, ThemeCategory, VisualizerTheme};
 use macroquad::prelude::*;
 
-pub struct WaveMeshTheme;
+const COLS: usize = 68;
+const ROWS: usize = 42;
+
+pub struct WaveMeshTheme {
+    orbit: OrbitCamera,
+    inside: Vec<bool>,
+    pts: Vec<Vec3>,
+    heights: Vec<f32>,
+}
+
+impl WaveMeshTheme {
+    pub fn new() -> Self {
+        let total = COLS * ROWS;
+        Self {
+            orbit: OrbitCamera::new(0.0, 0.30, 18.3),
+            inside: vec![false; total],
+            pts: vec![Vec3::ZERO; total],
+            heights: vec![0.0; total],
+        }
+    }
+}
+
+impl Default for WaveMeshTheme {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl VisualizerTheme for WaveMeshTheme {
     fn id(&self) -> &'static str {
@@ -23,9 +49,13 @@ impl VisualizerTheme for WaveMeshTheme {
     }
 
     fn render_custom(&mut self, frame: &AudioFrame, _shader_engine: &ShaderEngine) {
+        let (_, my) = mouse_position();
+        let in_canvas = my > 96.0 && my < screen_height() - 150.0;
+        self.orbit.update(in_canvas);
+
         let t = frame.time;
         let cam = Camera3D {
-            position: vec3(0.0, 5.4, 17.5),
+            position: self.orbit.position(0.0, -frame.beat * 0.45),
             target: vec3(0.0, -0.1, 0.0),
             up: vec3(0.0, 1.0, 0.0),
             fovy: 38.0_f32.to_radians(),
@@ -33,33 +63,26 @@ impl VisualizerTheme for WaveMeshTheme {
         };
         set_camera(&cam);
 
-        let cols: usize = 68;
-        let rows: usize = 42;
         let rx_max: f32 = 13.8;
         let rz_max: f32 = 7.4;
-
-        let mut inside = vec![false; cols * rows];
-        let mut pts = vec![Vec3::ZERO; cols * rows];
-        let mut heights = vec![0.0_f32; cols * rows];
-
         let wave_amp = 0.42 + frame.energy * 1.15 + frame.bass * 0.65 + frame.beat * 0.35;
+        let wf_len = frame.waveform.len();
 
-        for r in 0..rows {
-            let v = (r as f32 / (rows - 1) as f32) * 2.0 - 1.0;
+        for r in 0..ROWS {
+            let v = (r as f32 / (ROWS - 1) as f32) * 2.0 - 1.0;
             let z = v * rz_max;
-            for c in 0..cols {
-                let u = (c as f32 / (cols - 1) as f32) * 2.0 - 1.0;
+            for c in 0..COLS {
+                let u = (c as f32 / (COLS - 1) as f32) * 2.0 - 1.0;
                 let x = u * rx_max;
-                let idx = r * cols + c;
+                let idx = r * COLS + c;
 
                 let ell = u * u + v * v;
                 if ell <= 1.02 {
-                    inside[idx] = true;
+                    self.inside[idx] = true;
                     let dist = ell.sqrt();
                     let band = ((dist * (NUM_BARS - 1) as f32) as usize).min(NUM_BARS - 1);
                     let spec = frame.bars[band];
-                    let wf = frame.waveform
-                        [((c * frame.waveform.len()) / cols).min(frame.waveform.len() - 1)];
+                    let wf = frame.waveform[((c * wf_len) / COLS).min(wf_len - 1)];
 
                     let w1 = (x * 0.58 + t * 1.15).sin() * (z * 0.72 - t * 0.85).cos();
                     let w2 = (x * 1.05 - z * 0.92 + t * 1.65).sin() * 0.52;
@@ -67,8 +90,10 @@ impl VisualizerTheme for WaveMeshTheme {
                     let w4 = wf * 0.48;
 
                     let h = (w1 * 0.55 + w2 * 0.45 + w3 + w4) * wave_amp * (0.55 + spec * 0.85);
-                    heights[idx] = h;
-                    pts[idx] = vec3(x, h, z);
+                    self.heights[idx] = h;
+                    self.pts[idx] = vec3(x, h, z);
+                } else {
+                    self.inside[idx] = false;
                 }
             }
         }
@@ -77,14 +102,14 @@ impl VisualizerTheme for WaveMeshTheme {
 
         for &(y_off, base_alpha) in &layers {
             let offset = vec3(0.0, y_off, 0.0);
-            for r in 0..rows {
-                for c in 0..cols {
-                    let i0 = r * cols + c;
-                    if !inside[i0] {
+            for r in 0..ROWS {
+                for c in 0..COLS {
+                    let i0 = r * COLS + c;
+                    if !self.inside[i0] {
                         continue;
                     }
-                    let p0 = pts[i0] + offset;
-                    let h0 = heights[i0];
+                    let p0 = self.pts[i0] + offset;
+                    let h0 = self.heights[i0];
                     let brightness = (0.72 + (h0 + 0.5) * 0.24).clamp(0.45, 1.0);
                     let col = Color::new(
                         0.72 * brightness + 0.08,
@@ -93,22 +118,22 @@ impl VisualizerTheme for WaveMeshTheme {
                         base_alpha * (0.75 + 0.25 * brightness),
                     );
 
-                    if c + 1 < cols {
-                        let i1 = r * cols + (c + 1);
-                        if inside[i1] {
-                            draw_line_3d(p0, pts[i1] + offset, col);
+                    if c + 1 < COLS {
+                        let i1 = r * COLS + (c + 1);
+                        if self.inside[i1] {
+                            draw_line_3d(p0, self.pts[i1] + offset, col);
                         }
                     }
-                    if r + 1 < rows {
-                        let i2 = (r + 1) * cols + c;
-                        if inside[i2] {
-                            draw_line_3d(p0, pts[i2] + offset, col);
+                    if r + 1 < ROWS {
+                        let i2 = (r + 1) * COLS + c;
+                        if self.inside[i2] {
+                            draw_line_3d(p0, self.pts[i2] + offset, col);
                         }
                     }
-                    if c + 1 < cols && r + 1 < rows {
-                        let i3 = (r + 1) * cols + (c + 1);
-                        if inside[i3] {
-                            draw_line_3d(p0, pts[i3] + offset, col);
+                    if c + 1 < COLS && r + 1 < ROWS {
+                        let i3 = (r + 1) * COLS + (c + 1);
+                        if self.inside[i3] {
+                            draw_line_3d(p0, self.pts[i3] + offset, col);
                         }
                     }
                 }

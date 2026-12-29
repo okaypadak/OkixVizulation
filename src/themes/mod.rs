@@ -45,6 +45,59 @@ pub trait VisualizerTheme {
     fn render_custom(&mut self, _frame: &AudioFrame, _shader_engine: &ShaderEngine) {}
 }
 
+/// Shared interactive orbit camera controller for 3D themes.
+#[derive(Clone, Copy)]
+pub struct OrbitCamera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    default_yaw: f32,
+    default_pitch: f32,
+    default_distance: f32,
+}
+
+impl OrbitCamera {
+    pub fn new(yaw: f32, pitch: f32, distance: f32) -> Self {
+        Self {
+            yaw,
+            pitch,
+            distance,
+            default_yaw: yaw,
+            default_pitch: pitch,
+            default_distance: distance,
+        }
+    }
+
+    pub fn update(&mut self, allow_mouse: bool) {
+        if allow_mouse {
+            if is_mouse_button_down(MouseButton::Left) {
+                let delta = mouse_delta_position();
+                self.yaw += delta.x * 2.4;
+                self.pitch = (self.pitch - delta.y * 1.8).clamp(0.08, 1.42);
+            }
+            let (_, wy) = mouse_wheel();
+            if wy.abs() > 0.01 {
+                self.distance = (self.distance - wy * 0.9).clamp(6.0, 34.0);
+            }
+        }
+        if is_key_pressed(KeyCode::R) {
+            self.yaw = self.default_yaw;
+            self.pitch = self.default_pitch;
+            self.distance = self.default_distance;
+        }
+    }
+
+    pub fn position(&self, extra_yaw: f32, dist_offset: f32) -> Vec3 {
+        let y = self.yaw + extra_yaw;
+        let d = (self.distance + dist_offset).max(3.5);
+        vec3(
+            y.sin() * self.pitch.cos() * d,
+            self.pitch.sin() * d,
+            y.cos() * self.pitch.cos() * d,
+        )
+    }
+}
+
 pub fn hsl_to_color(h: f32, s: f32, l: f32, a: f32) -> Color {
     let h = h.rem_euclid(1.0);
     let s = s.clamp(0.0, 1.0);

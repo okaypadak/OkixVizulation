@@ -1,51 +1,60 @@
+use super::ring::StreamingStereoFifo;
 use super::SharedAudioBuffer;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::fs::File;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
 #[derive(Clone)]
 pub struct PlaybackState {
     #[allow(dead_code)]
     pub title: String,
+    #[allow(dead_code)]
     pub sample_rate: u32,
-    #[allow(dead_code)]
-    pub channels: usize,
-    pub total_frames: usize,
-    pub position_frames: Arc<AtomicUsize>,
+    pub duration_ms: u64,
+    pub position_ms: Arc<AtomicU64>,
     pub paused: Arc<AtomicBool>,
-    #[allow(dead_code)]
-    pub volume: Arc<Mutex<f32>>,
+    pub finished: Arc<AtomicBool>,
+    pub volume_bits: Arc<AtomicU32>,
+    seek_request_ms: Arc<AtomicU64>,
 }
+
+const NO_SEEK: u64 = u64::MAX;
 
 impl PlaybackState {
     pub fn progress(&self) -> f32 {
-        if self.total_frames == 0 {
+        if self.duration_ms == 0 {
             return 0.0;
         }
-        (self.position_frames.load(Ordering::Relaxed) as f32 / self.total_frames as f32)
-            .clamp(0.0, 1.0)
+        (self.position_ms.load(Ordering::Relaxed) as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
     }
 
     pub fn elapsed_secs(&self) -> f32 {
-        self.position_frames.load(Ordering::Relaxed) as f32 / self.sample_rate.max(1) as f32
+        self.position_ms.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
     pub fn duration_secs(&self) -> f32 {
-        self.total_frames as f32 / self.sample_rate.max(1) as f32
+        self.duration_ms as f32 / 1000.0
     }
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
     }
 
     pub fn toggle_pause(&self) {
@@ -55,234 +64,156 @@ impl PlaybackState {
 
     pub fn seek_ratio(&self, ratio: f32) {
         let clamped = ratio.clamp(0.0, 0.999);
-        let frame = (clamped * self.total_frames as f32) as usize;
-        self.position_frames.store(frame, Ordering::Relaxed);
+        let target_ms = (clamped * self.duration_ms as f32) as u64;
+        self.seek_request_ms.store(target_ms, Ordering::Relaxed);
+        self.position_ms.store(target_ms, Ordering::Relaxed);
+        self.finished.store(false, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5)
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.volume_bits
+            .store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 }
 
 pub struct FileAudioPlayer {
     _stream: Stream,
     pub state: PlaybackState,
+    stop_flag: Arc<AtomicBool>,
+    decoder_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for FileAudioPlayer {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.decoder_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl FileAudioPlayer {
-    pub fn open(path: &Path, buffer: SharedAudioBuffer) -> Result<Self, String> {
-        let (pcm_samples, sample_rate, channels) = decode_audio_file(path)?;
-        if pcm_samples.is_empty() || channels == 0 {
-            return Err("Ses dosyasi bos".to_string());
-        }
-
-        let total_frames = pcm_samples.len() / channels;
+    pub fn open(path: &Path, buffer: SharedAudioBuffer, initial_volume: f32) -> Result<Self, String> {
+        let path_buf = path.to_path_buf();
         let title = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("Ses Dosyasi")
+            .unwrap_or("Ses Dosyası")
             .to_string();
+
+        // Probe file metadata first so we know sample rate & duration before starting playback.
+        let (src_rate, duration_ms) = probe_audio_meta(&path_buf)?;
 
         let host = cpal::default_host();
         let device = host
             .default_output_device()
-            .ok_or_else(|| "Ses cikis cihazi bulunamadi".to_string())?;
+            .ok_or_else(|| "Ses çıkış cihazı bulunamadı".to_string())?;
         let supported = device
             .default_output_config()
-            .map_err(|e| format!("Ses yapilandirma hatasi: {}", e))?;
+            .map_err(|e| format!("Ses yapılandırma hatası: {}", e))?;
         let out_config: StreamConfig = supported.clone().into();
-        let out_channels = out_config.channels as usize;
-        let out_rate = out_config.sample_rate.0;
+        let out_channels = (out_config.channels as usize).max(1);
+        let out_rate = out_config.sample_rate.0.max(8000);
 
-        // Resample linearly if file sample rate differs from device output rate.
-        let (final_samples, final_rate) = if out_rate != sample_rate {
-            (
-                resample_linear(&pcm_samples, channels, sample_rate, out_rate),
-                out_rate,
-            )
-        } else {
-            (pcm_samples, sample_rate)
-        };
-        let final_total_frames = final_samples.len() / channels;
-        buffer.set_sample_rate(final_rate);
+        buffer.reset_metrics();
+        buffer.set_sample_rate(out_rate);
 
-        let position_frames = Arc::new(AtomicUsize::new(0));
+        // Lock-free stereo FIFO (~2 seconds at 48 kHz = 131072 stereo frames).
+        let fifo = Arc::new(StreamingStereoFifo::new(131_072));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let volume = Arc::new(Mutex::new(0.9_f32));
+        let finished = Arc::new(AtomicBool::new(false));
+        let position_ms = Arc::new(AtomicU64::new(0));
+        let played_frames = Arc::new(AtomicU64::new(0));
+        let seek_request_ms = Arc::new(AtomicU64::new(NO_SEEK));
+        let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.5).to_bits()));
 
-        let samples_arc = Arc::new(final_samples);
         let state = PlaybackState {
             title: title.clone(),
-            sample_rate: final_rate,
-            channels,
-            total_frames: final_total_frames,
-            position_frames: position_frames.clone(),
+            sample_rate: out_rate,
+            duration_ms,
+            position_ms: position_ms.clone(),
             paused: paused.clone(),
-            volume: volume.clone(),
+            finished: finished.clone(),
+            volume_bits: volume_bits.clone(),
+            seek_request_ms: seek_request_ms.clone(),
         };
 
-        let _ = total_frames;
+        // Spawn background streaming decoder thread (zero RAM bloat on large FLAC/MP3 files).
+        let thread_fifo = fifo.clone();
+        let thread_stop = stop_flag.clone();
+        let thread_finished = finished.clone();
+        let thread_seek = seek_request_ms.clone();
+        let thread_pos = position_ms.clone();
+        let thread_played = played_frames.clone();
+        let decoder_thread = thread::spawn(move || {
+            stream_decode_loop(
+                &path_buf,
+                src_rate,
+                out_rate,
+                thread_fifo,
+                thread_stop,
+                thread_finished,
+                thread_seek,
+                thread_pos,
+                thread_played,
+            );
+        });
+
         let stream = match supported.sample_format() {
             SampleFormat::F32 => build_output_f32(
                 &device,
                 &out_config,
-                samples_arc,
-                channels,
                 out_channels,
-                final_total_frames,
-                position_frames,
+                out_rate,
+                fifo,
                 paused,
-                volume,
+                volume_bits,
+                played_frames,
+                position_ms,
                 buffer.clone(),
             )?,
             SampleFormat::I16 => build_output_i16(
                 &device,
                 &out_config,
-                samples_arc,
-                channels,
                 out_channels,
-                final_total_frames,
-                position_frames,
+                out_rate,
+                fifo,
                 paused,
-                volume,
+                volume_bits,
+                played_frames,
+                position_ms,
                 buffer.clone(),
             )?,
-            _ => {
-                return Err("Desteklenmeyen ses cikis formati".to_string());
-            }
+            _ => return Err("Desteklenmeyen ses çıkış formatı".to_string()),
         };
 
         stream
             .play()
-            .map_err(|e| format!("Ses oynatma baslatilamadi: {}", e))?;
-        buffer.set_status(format!("Caliniyor: {}", title));
+            .map_err(|e| format!("Ses oynatma başlatılamadı: {}", e))?;
+        buffer.set_status(format!("Çalınıyor: {}", title));
 
         Ok(Self {
             _stream: stream,
             state,
+            stop_flag,
+            decoder_thread: Some(decoder_thread),
         })
     }
 }
 
-fn fill_mono_and_out(
-    out_buf: &mut [f32],
-    samples: &[f32],
-    in_ch: usize,
-    out_ch: usize,
-    total_frames: usize,
-    pos: &AtomicUsize,
-    paused: &AtomicBool,
-    volume: &Mutex<f32>,
-    fft_buf: &SharedAudioBuffer,
-) {
-    if paused.load(Ordering::Relaxed) || total_frames == 0 {
-        out_buf.fill(0.0);
-        return;
-    }
-
-    let vol = volume.lock().map(|v| *v).unwrap_or(0.9);
-    let mut cur = pos.load(Ordering::Relaxed);
-    let mut mono_chunk = Vec::with_capacity(out_buf.len() / out_ch.max(1));
-
-    for frame in out_buf.chunks_mut(out_ch) {
-        if cur >= total_frames {
-            cur = 0; // loop smoothly
-        }
-        let base = cur * in_ch;
-        let mut sum = 0.0;
-        for c in 0..out_ch {
-            let src_c = c.min(in_ch - 1);
-            let s = samples[base + src_c] * vol;
-            frame[c] = s;
-            sum += s;
-        }
-        mono_chunk.push(sum / out_ch.max(1) as f32);
-        cur += 1;
-    }
-
-    pos.store(cur, Ordering::Relaxed);
-    fft_buf.push_mono(&mono_chunk);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_output_f32(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    samples: Arc<Vec<f32>>,
-    in_ch: usize,
-    out_ch: usize,
-    total_frames: usize,
-    pos: Arc<AtomicUsize>,
-    paused: Arc<AtomicBool>,
-    volume: Arc<Mutex<f32>>,
-    fft_buf: SharedAudioBuffer,
-) -> Result<Stream, String> {
-    device
-        .build_output_stream(
-            config,
-            move |data: &mut [f32], _| {
-                fill_mono_and_out(
-                    data,
-                    &samples,
-                    in_ch,
-                    out_ch,
-                    total_frames,
-                    &pos,
-                    &paused,
-                    &volume,
-                    &fft_buf,
-                );
-            },
-            |err| eprintln!("Oynatma hatasi: {}", err),
-            None,
-        )
-        .map_err(|e| format!("Cikis akisi hatasi: {}", e))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_output_i16(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    samples: Arc<Vec<f32>>,
-    in_ch: usize,
-    out_ch: usize,
-    total_frames: usize,
-    pos: Arc<AtomicUsize>,
-    paused: Arc<AtomicBool>,
-    volume: Arc<Mutex<f32>>,
-    fft_buf: SharedAudioBuffer,
-) -> Result<Stream, String> {
-    device
-        .build_output_stream(
-            config,
-            move |data: &mut [i16], _| {
-                let mut temp = vec![0.0_f32; data.len()];
-                fill_mono_and_out(
-                    &mut temp,
-                    &samples,
-                    in_ch,
-                    out_ch,
-                    total_frames,
-                    &pos,
-                    &paused,
-                    &volume,
-                    &fft_buf,
-                );
-                for (dst, src) in data.iter_mut().zip(temp.iter()) {
-                    *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                }
-            },
-            |err| eprintln!("Oynatma hatasi: {}", err),
-            None,
-        )
-        .map_err(|e| format!("Cikis akisi hatasi: {}", e))
-}
-
-fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize), String> {
-    let file = File::open(path).map_err(|e| format!("Dosya acilamadi: {}", e))?;
+fn probe_audio_meta(path: &Path) -> Result<(u32, u64), String> {
+    let file = File::open(path).map_err(|e| format!("Dosya açılamadı: {}", e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-
     let probed = symphonia::default::get_probe()
         .format(
             &hint,
@@ -290,36 +221,149 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize), String> {
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
-        .map_err(|e| format!("Ses formati okunamadi: {}", e))?;
-
-    let mut format = probed.format;
-    let track = format
+        .map_err(|e| format!("Ses formatı okunamadı: {}", e))?;
+    let track = probed
+        .format
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| "Ses izi bulunamadi".to_string())?;
+        .ok_or_else(|| "Ses izi bulunamadı".to_string())?;
+    let sr = track.codec_params.sample_rate.unwrap_or(44100).max(8000);
+    let dur_ms = if let (Some(frames), Some(tb)) =
+        (track.codec_params.n_frames, track.codec_params.time_base)
+    {
+        let t = tb.calc_time(frames);
+        t.seconds * 1000 + (t.frac * 1000.0) as u64
+    } else if let Some(frames) = track.codec_params.n_frames {
+        frames * 1000 / sr as u64
+    } else {
+        0
+    };
+    Ok((sr, dur_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_decode_loop(
+    path: &PathBuf,
+    src_rate_hint: u32,
+    out_rate: u32,
+    fifo: Arc<StreamingStereoFifo>,
+    stop: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    seek_req_ms: Arc<AtomicU64>,
+    pos_ms: Arc<AtomicU64>,
+    played_frames: Arc<AtomicU64>,
+) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            finished.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = match symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) {
+        Ok(p) => p,
+        Err(_) => {
+            finished.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let mut format = probed.format;
+    let track = match format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    {
+        Some(t) => t,
+        None => {
+            finished.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
     let track_id = track.id;
-    let sample_rate = track.codec_params.sample_rate.unwrap_or(44100);
-    let channels = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(2)
-        .max(1);
-
-    let mut decoder = symphonia::default::get_codecs()
+    let src_rate = track.codec_params.sample_rate.unwrap_or(src_rate_hint).max(8000);
+    let mut decoder = match symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("Codec olusturulamadi: {}", e))?;
+    {
+        Ok(d) => d,
+        Err(_) => {
+            finished.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
 
-    let mut out = Vec::<f32>::new();
+    let ratio = src_rate as f64 / out_rate as f64;
+    let mut resample_accum = 0.0_f64;
+    let mut prev_l = 0.0_f32;
+    let mut prev_r = 0.0_f32;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
-    loop {
+    while !stop.load(Ordering::Relaxed) {
+        // Handle pending seek requests.
+        let req = seek_req_ms.swap(NO_SEEK, Ordering::Relaxed);
+        if req != NO_SEEK {
+            let secs = req / 1000;
+            let frac = (req % 1000) as f64 / 1000.0;
+            if format
+                .seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time: Time::new(secs, frac),
+                        track_id: Some(track_id),
+                    },
+                )
+                .is_ok()
+            {
+                decoder.reset();
+                fifo.clear_by_producer();
+                let target_frames = (req as f64 * out_rate as f64 / 1000.0) as u64;
+                played_frames.store(target_frames, Ordering::Relaxed);
+                pos_ms.store(req, Ordering::Relaxed);
+                finished.store(false, Ordering::Relaxed);
+                resample_accum = 0.0;
+            }
+        }
+
+        // Wait gently if FIFO is nearly full.
+        if fifo.available_write() < 4096 {
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(Error::IoError(_)) => break,
-            Err(Error::ResetRequired) => break,
-            Err(_) => break,
+            Err(Error::IoError(_)) => {
+                // Wait until queued samples drain before signaling EOF.
+                while !stop.load(Ordering::Relaxed)
+                    && fifo.available_write() < 131_072 - 1024
+                {
+                    if seek_req_ms.load(Ordering::Relaxed) != NO_SEEK {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                if seek_req_ms.load(Ordering::Relaxed) != NO_SEEK {
+                    continue;
+                }
+                finished.store(true, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(60));
+                continue;
+            }
+            Err(_) => {
+                finished.store(true, Ordering::Relaxed);
+                break;
+            }
         };
 
         if packet.track_id() != track_id {
@@ -328,42 +372,228 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize), String> {
 
         match decoder.decode(&packet) {
             Ok(audio_buf) => {
+                let ch = audio_buf.spec().channels.count().max(1);
                 if sample_buf.is_none() {
                     let spec = *audio_buf.spec();
-                    let duration = audio_buf.capacity() as u64;
-                    sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
+                    let capacity = audio_buf.capacity() as u64;
+                    sample_buf = Some(SampleBuffer::<f32>::new(capacity, spec));
                 }
                 if let Some(buf) = &mut sample_buf {
                     buf.copy_interleaved_ref(audio_buf);
-                    out.extend_from_slice(buf.samples());
+                    let samples = buf.samples();
+                    for frame in samples.chunks(ch) {
+                        let l = frame[0];
+                        let r = if ch > 1 { frame[1] } else { l };
+
+                        // Lightweight streaming linear resampler.
+                        while resample_accum < 1.0 && !stop.load(Ordering::Relaxed) {
+                            let frac = resample_accum as f32;
+                            let out_l = prev_l + (l - prev_l) * frac;
+                            let out_r = prev_r + (r - prev_r) * frac;
+                            while !fifo.push(out_l, out_r) {
+                                if stop.load(Ordering::Relaxed)
+                                    || seek_req_ms.load(Ordering::Relaxed) != NO_SEEK
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(3));
+                            }
+                            resample_accum += ratio;
+                        }
+                        resample_accum -= 1.0;
+                        prev_l = l;
+                        prev_r = r;
+                    }
                 }
             }
             Err(Error::DecodeError(_)) => continue,
             Err(_) => break,
         }
     }
-
-    Ok((out, sample_rate, channels))
 }
 
-fn resample_linear(input: &[f32], channels: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    let src_frames = input.len() / channels;
-    if src_frames < 2 || src_rate == 0 || dst_rate == 0 {
-        return input.to_vec();
-    }
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let dst_frames = ((src_frames as f64) / ratio).round() as usize;
-    let mut out = Vec::with_capacity(dst_frames * channels);
+#[allow(clippy::too_many_arguments)]
+fn build_output_f32(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    out_ch: usize,
+    out_rate: u32,
+    fifo: Arc<StreamingStereoFifo>,
+    paused: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
+    played_frames: Arc<AtomicU64>,
+    pos_ms: Arc<AtomicU64>,
+    fft_buf: SharedAudioBuffer,
+) -> Result<Stream, String> {
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [f32], _| {
+                if paused.load(Ordering::Relaxed) {
+                    data.fill(0.0);
+                    return;
+                }
+                let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+                fft_buf.mark_callback();
+                let mut count = 0_u64;
+                for frame in data.chunks_mut(out_ch) {
+                    let (l, r) = match fifo.pop() {
+                        Some((a, b)) => (a * vol, b * vol),
+                        None => (0.0, 0.0),
+                    };
+                    frame[0] = l;
+                    if out_ch > 1 {
+                        frame[1] = r;
+                        for c in frame.iter_mut().skip(2) {
+                            *c = (l + r) * 0.5;
+                        }
+                    }
+                    fft_buf.push_stereo_sample(l, r);
+                    count += 1;
+                }
+                let total = played_frames.fetch_add(count, Ordering::Relaxed) + count;
+                pos_ms.store(total * 1000 / out_rate as u64, Ordering::Relaxed);
+            },
+            |err| eprintln!("Oynatma hatasi: {}", err),
+            None,
+        )
+        .map_err(|e| format!("Çıkış akışı hatası: {}", e))
+}
 
-    for i in 0..dst_frames {
-        let src_pos = i as f64 * ratio;
-        let idx = (src_pos.floor() as usize).min(src_frames - 2);
-        let frac = (src_pos - idx as f64) as f32;
-        for c in 0..channels {
-            let s0 = input[idx * channels + c];
-            let s1 = input[(idx + 1) * channels + c];
-            out.push(s0 + (s1 - s0) * frac);
+#[allow(clippy::too_many_arguments)]
+fn build_output_i16(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    out_ch: usize,
+    out_rate: u32,
+    fifo: Arc<StreamingStereoFifo>,
+    paused: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
+    played_frames: Arc<AtomicU64>,
+    pos_ms: Arc<AtomicU64>,
+    fft_buf: SharedAudioBuffer,
+) -> Result<Stream, String> {
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [i16], _| {
+                if paused.load(Ordering::Relaxed) {
+                    data.fill(0);
+                    return;
+                }
+                let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+                let scale = i16::MAX as f32;
+                fft_buf.mark_callback();
+                let mut count = 0_u64;
+                for frame in data.chunks_mut(out_ch) {
+                    let (l, r) = match fifo.pop() {
+                        Some((a, b)) => (a * vol, b * vol),
+                        None => (0.0, 0.0),
+                    };
+                    frame[0] = (l.clamp(-1.0, 1.0) * scale) as i16;
+                    if out_ch > 1 {
+                        frame[1] = (r.clamp(-1.0, 1.0) * scale) as i16;
+                        let m = (((l + r) * 0.5).clamp(-1.0, 1.0) * scale) as i16;
+                        for c in frame.iter_mut().skip(2) {
+                            *c = m;
+                        }
+                    }
+                    fft_buf.push_stereo_sample(l, r);
+                    count += 1;
+                }
+                let total = played_frames.fetch_add(count, Ordering::Relaxed) + count;
+                pos_ms.store(total * 1000 / out_rate as u64, Ordering::Relaxed);
+            },
+            |err| eprintln!("Oynatma hatasi: {}", err),
+            None,
+        )
+        .map_err(|e| format!("Çıkış akışı hatası: {}", e))
+}
+
+/// Simple playlist manager supporting multiple tracks, folders, next/prev, and shuffle.
+pub struct Playlist {
+    pub items: Vec<PathBuf>,
+    pub index: usize,
+    pub shuffle: bool,
+    shuffle_seed: u64,
+}
+
+impl Playlist {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            index: 0,
+            shuffle: false,
+            shuffle_seed: 0x9E37_79B9_7F4A_7C15,
         }
     }
-    out
+
+    pub fn is_audio_file(path: &Path) -> bool {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        matches!(
+            ext.as_deref(),
+            Some("mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac")
+        )
+    }
+
+    pub fn add_paths(&mut self, paths: Vec<PathBuf>) -> Option<PathBuf> {
+        let first_added_idx = self.items.len();
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    children.sort();
+                    for child in children {
+                        if child.is_file() && Self::is_audio_file(&child) {
+                            self.items.push(child);
+                        }
+                    }
+                }
+            } else if p.is_file() && Self::is_audio_file(&p) {
+                self.items.push(p);
+            }
+        }
+        if self.items.len() > first_added_idx {
+            self.index = first_added_idx;
+            self.items.get(self.index).cloned()
+        } else {
+            None
+        }
+    }
+
+    pub fn next_track(&mut self) -> Option<PathBuf> {
+        if self.items.is_empty() {
+            return None;
+        }
+        if self.shuffle && self.items.len() > 1 {
+            self.shuffle_seed = self
+                .shuffle_seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next = (self.shuffle_seed as usize) % self.items.len();
+            if next == self.index {
+                next = (next + 1) % self.items.len();
+            }
+            self.index = next;
+        } else {
+            self.index = (self.index + 1) % self.items.len();
+        }
+        self.items.get(self.index).cloned()
+    }
+
+    pub fn prev_track(&mut self) -> Option<PathBuf> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let len = self.items.len();
+        self.index = (self.index + len - 1) % len;
+        self.items.get(self.index).cloned()
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+    }
 }

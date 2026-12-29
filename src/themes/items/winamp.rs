@@ -1,120 +1,15 @@
-use crate::audio::AudioFrame;
+use crate::audio::{AudioFrame, NUM_BARS};
 use crate::shaders::ShaderEngine;
 use crate::themes::{ThemeCategory, VisualizerTheme};
 use macroquad::prelude::*;
 
-pub struct WinampTheme {
-    feedback_mat: Material,
-    present_mat: Material,
-    rt_a: Option<RenderTarget>,
-    rt_b: Option<RenderTarget>,
-    rt_size: (u32, u32),
-    flip: bool,
-    first_frame: bool,
-}
+/// Authentic compact Winamp 2.x LCD spectrum analyzer + 7-segment digital clock.
+/// Strictly locked to its native compact pixel-art aspect ratio so it never stretches or distorts.
+pub struct WinampTheme;
 
 impl WinampTheme {
     pub fn new() -> Self {
-        let feedback_params = || MaterialParams {
-            uniforms: vec![
-                UniformDesc::new("u_res", UniformType::Float2),
-                UniformDesc::new("u_time", UniformType::Float1),
-                UniformDesc::new("u_bass", UniformType::Float1),
-                UniformDesc::new("u_mid", UniformType::Float1),
-                UniformDesc::new("u_treble", UniformType::Float1),
-                UniformDesc::new("u_energy", UniformType::Float1),
-                UniformDesc::new("u_beat", UniformType::Float1),
-            ],
-            textures: vec!["u_prev".to_string(), "u_fft".to_string()],
-            ..Default::default()
-        };
-
-        let feedback_mat = load_material(
-            ShaderSource::Glsl {
-                vertex: VERTEX_SHADER,
-                fragment: FEEDBACK_FRAG,
-            },
-            feedback_params(),
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("Winamp feedback shader derleme hatasi: {:?}", e);
-            load_material(
-                ShaderSource::Glsl {
-                    vertex: VERTEX_SHADER,
-                    fragment: FALLBACK_FEEDBACK_FRAG,
-                },
-                feedback_params(),
-            )
-            .expect("Winamp feedback fallback shader compile failed")
-        });
-
-        let present_params = || MaterialParams {
-            uniforms: vec![
-                UniformDesc::new("u_res", UniformType::Float2),
-                UniformDesc::new("u_beat", UniformType::Float1),
-            ],
-            textures: vec!["u_tex".to_string()],
-            ..Default::default()
-        };
-
-        let present_mat = load_material(
-            ShaderSource::Glsl {
-                vertex: VERTEX_SHADER,
-                fragment: PRESENT_FRAG,
-            },
-            present_params(),
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("Winamp present shader derleme hatasi: {:?}", e);
-            load_material(
-                ShaderSource::Glsl {
-                    vertex: VERTEX_SHADER,
-                    fragment: FALLBACK_PRESENT_FRAG,
-                },
-                present_params(),
-            )
-            .expect("Winamp present fallback shader compile failed")
-        });
-
-        Self {
-            feedback_mat,
-            present_mat,
-            rt_a: None,
-            rt_b: None,
-            rt_size: (0, 0),
-            flip: false,
-            first_frame: true,
-        }
-    }
-
-    fn ensure_targets(&mut self, w: f32, h: f32) {
-        let scale = (1920.0 / w.max(1.0)).min(1.0);
-        let tw = ((w * scale).round() as u32).max(64);
-        let th = ((h * scale).round() as u32).max(64);
-
-        if self.rt_size != (tw, th) || self.rt_a.is_none() || self.rt_b.is_none() {
-            let rt_a = render_target(tw, th);
-            let rt_b = render_target(tw, th);
-            rt_a.texture.set_filter(FilterMode::Linear);
-            rt_b.texture.set_filter(FilterMode::Linear);
-
-            for rt in [&rt_a, &rt_b] {
-                set_camera(&Camera2D {
-                    render_target: Some(rt.clone()),
-                    zoom: vec2(2.0 / tw as f32, 2.0 / th as f32),
-                    target: vec2(tw as f32 * 0.5, th as f32 * 0.5),
-                    ..Default::default()
-                });
-                clear_background(BLACK);
-            }
-            set_default_camera();
-
-            self.rt_a = Some(rt_a);
-            self.rt_b = Some(rt_b);
-            self.rt_size = (tw, th);
-            self.flip = false;
-            self.first_frame = true;
-        }
+        Self
     }
 }
 
@@ -138,289 +33,239 @@ impl VisualizerTheme for WinampTheme {
     }
 
     fn clear_color(&self, _frame: &AudioFrame) -> Color {
-        BLACK
+        Color::new(0.055, 0.052, 0.082, 1.0)
     }
 
-    fn render_custom(&mut self, frame: &AudioFrame, shader_engine: &ShaderEngine) {
+    fn render_custom(&mut self, frame: &AudioFrame, _shader_engine: &ShaderEngine) {
         let sw = screen_width();
         let sh = screen_height();
-        self.ensure_targets(sw, sh);
 
-        let (tw, th) = (self.rt_size.0 as f32, self.rt_size.1 as f32);
-        let (src_rt, dst_rt) = match (&self.rt_a, &self.rt_b) {
-            (Some(a), Some(b)) => {
-                if self.flip {
-                    (b.clone(), a.clone())
-                } else {
-                    (a.clone(), b.clone())
-                }
+        // Compact native Winamp LCD grid (100x50 virtual crisp pixels) scaled by integer factor.
+        // Keeping scale modest ensures it looks authentically small, crisp, and never distorted.
+        let virt_w = 104.0_f32;
+        let virt_h = 54.0_f32;
+        let max_scale_x = (sw * 0.42) / virt_w;
+        let max_scale_y = (sh * 0.38) / virt_h;
+        let px = max_scale_x.min(max_scale_y).floor().clamp(3.0, 6.0);
+
+        let lcd_w = virt_w * px;
+        let lcd_h = virt_h * px;
+        let ox = ((sw - lcd_w) * 0.5).round();
+        let oy = ((sh - lcd_h) * 0.5 - 12.0).round();
+
+        // Classic Winamp outer dark slate-purple metallic deck housing.
+        let deck_pad_x = 12.0 * px * 0.55;
+        let deck_pad_y = 10.0 * px * 0.55;
+        let dx = ox - deck_pad_x;
+        let dy = oy - deck_pad_y;
+        let dw = lcd_w + deck_pad_x * 2.0;
+        let dh = lcd_h + deck_pad_y * 2.0;
+
+        // Subtle outer shadow
+        draw_rectangle(dx + 6.0, dy + 8.0, dw, dh, Color::new(0.0, 0.0, 0.0, 0.55));
+        // Deck chassis body
+        draw_rectangle(dx, dy, dw, dh, Color::new(0.165, 0.160, 0.235, 1.0));
+        // Top highlight bevel & bottom dark bevel
+        draw_line(dx, dy, dx + dw, dy, 2.0, Color::new(0.42, 0.42, 0.56, 1.0));
+        draw_line(dx, dy, dx, dy + dh, 2.0, Color::new(0.36, 0.36, 0.48, 1.0));
+        draw_line(dx, dy + dh, dx + dw, dy + dh, 2.0, Color::new(0.07, 0.07, 0.11, 1.0));
+        draw_line(dx + dw, dy, dx + dw, dy + dh, 2.0, Color::new(0.07, 0.07, 0.11, 1.0));
+
+        // Crisp inner recessed silver-gray LCD bezel
+        draw_rectangle(ox - 2.0, oy - 2.0, lcd_w + 4.0, lcd_h + 4.0, Color::new(0.50, 0.50, 0.56, 1.0));
+        draw_rectangle(ox - 1.0, oy - 1.0, lcd_w + 2.0, lcd_h + 2.0, Color::new(0.08, 0.08, 0.10, 1.0));
+
+        // Pure black LCD screen background
+        draw_rectangle(ox, oy, lcd_w, lcd_h, Color::new(0.0, 0.0, 0.0, 1.0));
+
+        // Iconic faint dot-matrix LCD grid
+        let dot_col = Color::new(0.11, 0.12, 0.18, 1.0);
+        let dot_step = 2.0 * px;
+        let dot_sz = (px * 0.40).max(1.0);
+        let mut gy = 1.0 * px;
+        while gy < lcd_h - px * 0.5 {
+            let mut gx = 1.0 * px;
+            while gx < lcd_w - px * 0.5 {
+                draw_rectangle(ox + gx, oy + gy, dot_sz, dot_sz, dot_col);
+                gx += dot_step;
             }
-            _ => return,
+            gy += dot_step;
+        }
+
+        // --- TOP-LEFT: Tiny green & dark-red indicator LEDs + classic green Play triangle ---
+        let green_led = Color::new(0.08, 0.96, 0.10, 1.0);
+        let red_dim = Color::new(0.42, 0.09, 0.05, 1.0);
+        let beat_green = if frame.beat > 0.35 {
+            Color::new(0.32, 1.0, 0.32, 1.0)
+        } else {
+            green_led
         };
+        draw_rectangle(ox + 7.0 * px, oy + 7.0 * px, 3.0 * px, 3.0 * px, beat_green);
+        draw_rectangle(ox + 7.0 * px, oy + 14.0 * px, 3.0 * px, 3.0 * px, red_dim);
 
-        // Pass 1: Feedback Warp + MilkDrop Emitters -> dst_rt
-        set_camera(&Camera2D {
-            render_target: Some(dst_rt.clone()),
-            zoom: vec2(2.0 / tw, 2.0 / th),
-            target: vec2(tw * 0.5, th * 0.5),
-            ..Default::default()
-        });
-        if self.first_frame {
-            clear_background(BLACK);
+        // Classic bright green play triangle
+        let tx = ox + 14.0 * px;
+        let ty = oy + 6.0 * px;
+        draw_triangle(
+            vec2(tx, ty),
+            vec2(tx, ty + 12.0 * px),
+            vec2(tx + 6.5 * px, ty + 6.0 * px),
+            green_led,
+        );
+
+        // --- TOP-RIGHT: Classic neon green 7-segment digital clock (MM:SS) ---
+        let total_secs = frame.time.max(0.0) as u32;
+        let mins = (total_secs / 60) % 100;
+        let secs = total_secs % 60;
+        let d0 = (mins / 10) as u8;
+        let d1 = (mins % 10) as u8;
+        let d2 = (secs / 10) as u8;
+        let d3 = (secs % 10) as u8;
+
+        let clock_y = oy + 6.0 * px;
+        let digit_w = 9.0 * px;
+        let digit_h = 15.0 * px;
+        let seg_t = (1.9 * px).max(2.0);
+        let clock_x = ox + 36.0 * px;
+
+        draw_7seg(d0, clock_x, clock_y, digit_w, digit_h, seg_t, green_led);
+        draw_7seg(d1, clock_x + 13.0 * px, clock_y, digit_w, digit_h, seg_t, green_led);
+
+        // Blinking classic colon
+        if total_secs % 2 == 0 {
+            draw_rectangle(
+                clock_x + 25.0 * px,
+                clock_y + 4.0 * px,
+                2.8 * px,
+                2.0 * px,
+                green_led,
+            );
+            draw_rectangle(
+                clock_x + 25.0 * px,
+                clock_y + 10.0 * px,
+                2.8 * px,
+                2.0 * px,
+                green_led,
+            );
         }
 
-        self.feedback_mat.set_uniform("u_res", (tw, th));
-        self.feedback_mat.set_uniform("u_time", frame.time);
-        self.feedback_mat.set_uniform("u_bass", frame.bass);
-        self.feedback_mat.set_uniform("u_mid", frame.mid);
-        self.feedback_mat.set_uniform("u_treble", frame.treble);
-        self.feedback_mat.set_uniform("u_energy", frame.energy);
-        self.feedback_mat.set_uniform("u_beat", frame.beat);
-        self.feedback_mat
-            .set_texture("u_prev", src_rt.texture.clone());
-        self.feedback_mat
-            .set_texture("u_fft", shader_engine.fft_texture());
+        draw_7seg(d2, clock_x + 31.0 * px, clock_y, digit_w, digit_h, seg_t, green_led);
+        draw_7seg(d3, clock_x + 44.0 * px, clock_y, digit_w, digit_h, seg_t, green_led);
 
-        gl_use_material(&self.feedback_mat);
-        draw_rectangle(0.0, 0.0, tw, th, WHITE);
-        gl_use_default_material();
-        set_default_camera();
+        // --- BOTTOM-LEFT: Faint classic blue scale axis dots ---
+        let axis_blue = Color::new(0.14, 0.56, 0.92, 0.85);
+        for row in 0..8 {
+            draw_rectangle(
+                ox + 4.5 * px,
+                oy + (26.0 + row as f32 * 3.0) * px,
+                1.0 * px,
+                1.2 * px,
+                axis_blue,
+            );
+        }
+        for col in 0..31 {
+            draw_rectangle(
+                ox + (5.0 + col as f32 * 3.0) * px,
+                oy + 48.0 * px,
+                1.1 * px,
+                1.0 * px,
+                axis_blue,
+            );
+        }
 
-        // Pass 2: Present dst_rt -> Screen with subtle bloom, tone mapping & vignette
-        self.present_mat.set_uniform("u_res", (sw, sh));
-        self.present_mat.set_uniform("u_beat", frame.beat);
-        self.present_mat
-            .set_texture("u_tex", dst_rt.texture.clone());
+        // --- BOTTOM: Exact 20 chunky Winamp 2.x spectrum bars + floating silver peak caps ---
+        let num_bars = 20_usize;
+        let max_rows = 16_usize;
+        let bar_start_x = ox + 8.0 * px;
+        let bar_base_y = oy + 46.5 * px;
+        let bar_w = 3.2 * px;
+        let bar_step = 4.4 * px;
+        let row_h = 1.0 * px;
+        let row_step = 1.25 * px;
 
-        gl_use_material(&self.present_mat);
-        draw_rectangle(0.0, 0.0, sw, sh, WHITE);
-        gl_use_default_material();
+        for b in 0..num_bars {
+            let bin_start = b * NUM_BARS / num_bars;
+            let bin_end = ((b + 1) * NUM_BARS / num_bars).max(bin_start + 1).min(NUM_BARS);
+            let mut val = 0.0_f32;
+            let mut peak = 0.0_f32;
+            for i in bin_start..bin_end {
+                val = val.max(frame.bars[i]);
+                peak = peak.max(frame.peaks[i]);
+            }
 
-        self.flip = !self.flip;
-        self.first_frame = false;
-    }
-}
+            let lit_rows = (val * max_rows as f32).round() as usize;
+            let bx = bar_start_x + b as f32 * bar_step;
 
-const VERTEX_SHADER: &str = r#"#version 100
-attribute vec3 position;
-attribute vec2 texcoord;
+            for r in 0..lit_rows.min(max_rows) {
+                let t = r as f32 / (max_rows - 1) as f32;
+                let col = winamp_bar_color(t);
+                let ry = bar_base_y - r as f32 * row_step;
+                draw_rectangle(bx, ry, bar_w, row_h, col);
+            }
 
-varying vec2 uv;
-
-uniform mat4 Model;
-uniform mat4 Projection;
-
-void main() {
-    gl_Position = Projection * Model * vec4(position, 1.0);
-    uv = texcoord;
-}
-"#;
-
-const FEEDBACK_FRAG: &str = r#"#version 100
-precision highp float;
-varying vec2 uv;
-uniform vec2 u_res;
-uniform float u_time;
-uniform float u_bass;
-uniform float u_mid;
-uniform float u_treble;
-uniform float u_energy;
-uniform float u_beat;
-uniform sampler2D u_prev;
-uniform sampler2D u_fft;
-
-vec3 palette(float t) {
-    vec3 a = vec3(0.55, 0.48, 0.62);
-    vec3 b = vec3(0.45, 0.46, 0.38);
-    vec3 c = vec3(1.0, 1.0, 1.0);
-    vec3 d = vec3(0.00, 0.33, 0.67);
-    return a + b * cos(6.28318 * (c * t + d));
-}
-
-float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-}
-
-void main() {
-    vec2 aspect = vec2(u_res.x / max(u_res.y, 1.0), 1.0);
-    vec2 p = (uv - 0.5) * aspect;
-    float r = length(p);
-    float a = atan(p.y, p.x);
-
-    // --- MilkDrop Liquid Domain Warp (slow, hypnotic, never dizzying) ---
-    float zoom = 1.0 - (0.0045 + u_bass * 0.009 + u_beat * 0.006);
-    float rot = sin(u_time * 0.19) * (0.0032 + u_mid * 0.0035);
-    float ca = cos(rot);
-    float sa = sin(rot);
-    vec2 wp = vec2(ca * p.x - sa * p.y, sa * p.x + ca * p.y) * zoom;
-
-    vec2 flow = vec2(
-        sin(p.y * 5.2 + u_time * 0.65) + cos(p.x * 3.8 - u_time * 0.45),
-        cos(p.x * 5.2 - u_time * 0.55) - sin(p.y * 3.8 + u_time * 0.50)
-    ) * (0.0016 + u_energy * 0.0022);
-
-    vec2 wuv = (wp + flow) / aspect + 0.5;
-    vec2 radial = normalize(p + vec2(0.0001));
-    vec2 disp = radial * (0.0016 + u_beat * 0.0010);
-
-    // Chromatic RGB dispersion trail sampling
-    vec3 prevChroma;
-    prevChroma.r = texture2D(u_prev, clamp(wuv + disp, vec2(0.001), vec2(0.999))).r;
-    prevChroma.g = texture2D(u_prev, clamp(wuv, vec2(0.001), vec2(0.999))).g;
-    prevChroma.b = texture2D(u_prev, clamp(wuv - disp, vec2(0.001), vec2(0.999))).b;
-
-    // Subtle 4-tap neighbor blur so trails melt like liquid smoke
-    vec2 texel = 1.5 / max(u_res, vec2(64.0));
-    vec3 blur = (
-        texture2D(u_prev, clamp(wuv + vec2(texel.x, 0.0), vec2(0.001), vec2(0.999))).rgb +
-        texture2D(u_prev, clamp(wuv - vec2(texel.x, 0.0), vec2(0.001), vec2(0.999))).rgb +
-        texture2D(u_prev, clamp(wuv + vec2(0.0, texel.y), vec2(0.001), vec2(0.999))).rgb +
-        texture2D(u_prev, clamp(wuv - vec2(0.0, texel.y), vec2(0.001), vec2(0.999))).rgb
-    ) * 0.25;
-
-    float decay = clamp(0.952 + u_energy * 0.015, 0.94, 0.972);
-    float edgeMask = smoothstep(0.0, 0.04, uv.x) * smoothstep(1.0, 0.96, uv.x)
-                   * smoothstep(0.0, 0.04, uv.y) * smoothstep(1.0, 0.96, uv.y);
-    vec3 prevCol = mix(prevChroma, blur, 0.18) * decay * edgeMask;
-
-    // --- Smoothly Morphing MilkDrop Audio Emitters (3 cross-fading phases ~12s each) ---
-    float phase = mod(u_time * 0.085, 3.0);
-    float wA = max(0.0, 1.0 - abs(phase)) + max(0.0, phase - 2.0);
-    float wB = max(0.0, 1.0 - abs(phase - 1.0));
-    float wC = max(0.0, 1.0 - abs(phase - 2.0));
-    float wSum = max(wA + wB + wC, 0.001);
-    wA /= wSum;
-    wB /= wSum;
-    wC /= wSum;
-
-    float symA = abs(a) / 3.14159265;
-    float specA = texture2D(u_fft, vec2(symA, 0.25)).r;
-    float waveA = texture2D(u_fft, vec2(symA, 0.75)).r * 2.0 - 1.0;
-
-    float specX = texture2D(u_fft, vec2(clamp(uv.x, 0.0, 1.0), 0.25)).r;
-    float waveX = texture2D(u_fft, vec2(clamp(uv.x, 0.0, 1.0), 0.75)).r * 2.0 - 1.0;
-
-    float hueBase = a / 6.2831853 + u_time * 0.065 + u_beat * 0.12;
-    vec3 baseCol = palette(hueBase);
-    float energyBoost = 0.72 + u_energy * 0.55 + u_treble * 0.35 + u_beat * 0.45;
-
-    vec3 emitCol = vec3(0.0);
-
-    // Emitter A: Classic Geiss Liquid Wave Ring
-    if (wA > 0.01) {
-        float r0 = 0.21 + u_bass * 0.065 + waveA * 0.095 + specA * 0.075;
-        float d = abs(r - r0);
-        float core = 0.0028 / (d + 0.0024);
-        float halo = 0.0075 / (d * 2.2 + 0.012);
-        vec3 colA = mix(baseCol, vec3(1.0, 0.98, 1.0), clamp(core * 0.55, 0.0, 0.85));
-        emitCol += colA * (core * 0.28 + halo * 0.10) * energyBoost * wA;
-    }
-
-    // Emitter B: Twin Flowing MilkDrop Ribbon Waves
-    if (wB > 0.01) {
-        float env = sin(clamp(uv.x, 0.0, 1.0) * 3.14159265);
-        float ribOff = (0.06 + specX * 0.14 + waveX * 0.13) * env;
-        float dTop = abs(p.y - ribOff);
-        float dBot = abs(p.y + ribOff);
-        float d = min(dTop, dBot);
-        float core = 0.0026 / (d + 0.0022);
-        float halo = 0.0072 / (d * 2.0 + 0.013);
-        vec3 colB = mix(palette(uv.x * 1.15 + u_time * 0.08 + u_beat * 0.1), vec3(1.0, 0.98, 1.0), clamp(core * 0.5, 0.0, 0.82));
-        emitCol += colB * (core * 0.28 + halo * 0.11) * env * energyBoost * wB;
-    }
-
-    // Emitter C: 6-Fold MilkDrop Sacred Flower Wave
-    if (wC > 0.01) {
-        float r0 = 0.17 + 0.085 * cos(6.0 * a + u_time * 0.35) + specA * 0.095 + waveA * 0.06;
-        float d = abs(r - r0);
-        float core = 0.0028 / (d + 0.0024);
-        float halo = 0.0075 / (d * 2.2 + 0.012);
-        vec3 colC = mix(palette(a / 3.14159 + u_time * 0.07 + r * 0.9), vec3(1.0, 0.98, 1.0), clamp(core * 0.52, 0.0, 0.84));
-        emitCol += colC * (core * 0.29 + halo * 0.10) * energyBoost * wC;
-    }
-
-    // Subtle radial FFT energy sparks bursting near the ring on beat hits
-    if (u_beat > 0.15) {
-        for (int i = 0; i < 12; i++) {
-            float fi = float(i);
-            float sAng = fi * 0.5235988 + u_time * 0.42;
-            float sRad = 0.18 + u_bass * 0.09 + (1.0 - u_beat) * 0.16 + hash(vec2(fi, floor(u_time * 4.0))) * 0.08;
-            vec2 sp = vec2(cos(sAng), sin(sAng)) * sRad;
-            float sd = length(p - sp);
-            vec3 sc = mix(palette(fi * 0.16 + u_time * 0.1), vec3(1.0), 0.45);
-            emitCol += sc * (0.00045 / (sd * sd + 0.00022)) * u_beat * (0.4 + u_treble * 0.55);
+            // Classic floating silver-white peak cap
+            if peak > 0.04 {
+                let peak_row = ((peak * max_rows as f32).round() as usize).min(max_rows);
+                let py = bar_base_y - peak_row as f32 * row_step;
+                draw_rectangle(bx, py, bar_w, row_h, Color::new(0.84, 0.86, 0.90, 1.0));
+            }
         }
     }
-
-    vec3 outCol = min(prevCol + emitCol, vec3(1.8));
-    gl_FragColor = vec4(outCol, 1.0);
 }
-"#;
 
-const PRESENT_FRAG: &str = r#"#version 100
-precision highp float;
-varying vec2 uv;
-uniform vec2 u_res;
-uniform float u_beat;
-uniform sampler2D u_tex;
-
-void main() {
-    // Flip Y so OpenGL bottom-up RenderTarget renders upright on screen
-    vec2 suv = vec2(uv.x, 1.0 - uv.y);
-    vec3 base = texture2D(u_tex, suv).rgb;
-
-    // Delicate 4-tap wide bloom for creamy liquid glow
-    vec2 o = vec2(0.003, 0.003);
-    vec3 bloom = (
-        texture2D(u_tex, clamp(suv + vec2(o.x, o.y), vec2(0.001), vec2(0.999))).rgb +
-        texture2D(u_tex, clamp(suv + vec2(-o.x, o.y), vec2(0.001), vec2(0.999))).rgb +
-        texture2D(u_tex, clamp(suv + vec2(o.x, -o.y), vec2(0.001), vec2(0.999))).rgb +
-        texture2D(u_tex, clamp(suv + vec2(-o.x, -o.y), vec2(0.001), vec2(0.999))).rgb
-    ) * 0.25;
-
-    vec3 col = base + bloom * (0.28 + u_beat * 0.10);
-
-    // Gentle filmic tone mapping & gamma
-    col = col / (col + vec3(0.85));
-    col = pow(max(col, vec3(0.0)), vec3(0.90));
-
-    // Very soft dark corner vignette
-    vec2 vc = (uv - 0.5) * vec2(u_res.x / max(u_res.y, 1.0), 1.0);
-    col *= smoothstep(1.38, 0.42, length(vc));
-
-    gl_FragColor = vec4(col, 1.0);
+/// Classic authentic Winamp 2.x bar palette: bright green -> lime -> yellow -> orange -> red.
+fn winamp_bar_color(t: f32) -> Color {
+    if t < 0.28 {
+        Color::new(0.10, 0.86, 0.08, 1.0)
+    } else if t < 0.48 {
+        Color::new(0.58, 0.92, 0.08, 1.0)
+    } else if t < 0.66 {
+        Color::new(0.95, 0.86, 0.08, 1.0)
+    } else if t < 0.84 {
+        Color::new(0.98, 0.48, 0.04, 1.0)
+    } else {
+        Color::new(0.95, 0.14, 0.08, 1.0)
+    }
 }
-"#;
 
-const FALLBACK_FEEDBACK_FRAG: &str = r#"#version 100
-precision highp float;
-varying vec2 uv;
-uniform vec2 u_res;
-uniform float u_time;
-uniform float u_bass;
-uniform float u_mid;
-uniform float u_treble;
-uniform float u_energy;
-uniform float u_beat;
-uniform sampler2D u_prev;
-uniform sampler2D u_fft;
+fn draw_7seg(digit: u8, x: f32, y: f32, w: f32, h: f32, t: f32, col: Color) {
+    // Segment bits: a(top), b(top-right), c(bot-right), d(bot), e(bot-left), f(top-left), g(mid)
+    let mask: u8 = match digit {
+        0 => 0b0111_111,
+        1 => 0b0000_110,
+        2 => 0b1011_011,
+        3 => 0b1001_111,
+        4 => 0b1100_110,
+        5 => 0b1101_101,
+        6 => 0b1111_101,
+        7 => 0b0000_111,
+        8 => 0b1111_111,
+        9 => 0b1101_111,
+        _ => 0,
+    };
 
-void main() {
-    float s = texture2D(u_fft, vec2(uv.x, 0.25)).r;
-    vec3 prev = texture2D(u_prev, uv).rgb * 0.94;
-    vec3 col = prev + vec3(0.15, 0.75, 1.0) * s * 0.25;
-    gl_FragColor = vec4(min(col, vec3(1.5)), 1.0);
+    let mid_y = y + (h - t) * 0.5;
+    let half_h = (h - t) * 0.5;
+
+    if mask & (1 << 0) != 0 {
+        draw_rectangle(x + t * 0.5, y, w - t, t, col); // a
+    }
+    if mask & (1 << 1) != 0 {
+        draw_rectangle(x + w - t, y + t * 0.5, t, half_h, col); // b
+    }
+    if mask & (1 << 2) != 0 {
+        draw_rectangle(x + w - t, mid_y + t * 0.5, t, half_h, col); // c
+    }
+    if mask & (1 << 3) != 0 {
+        draw_rectangle(x + t * 0.5, y + h - t, w - t, t, col); // d
+    }
+    if mask & (1 << 4) != 0 {
+        draw_rectangle(x, mid_y + t * 0.5, t, half_h, col); // e
+    }
+    if mask & (1 << 5) != 0 {
+        draw_rectangle(x, y + t * 0.5, t, half_h, col); // f
+    }
+    if mask & (1 << 6) != 0 {
+        draw_rectangle(x + t * 0.5, mid_y, w - t, t, col); // g
+    }
 }
-"#;
-
-const FALLBACK_PRESENT_FRAG: &str = r#"#version 100
-precision highp float;
-varying vec2 uv;
-uniform vec2 u_res;
-uniform float u_beat;
-uniform sampler2D u_tex;
-
-void main() {
-    gl_FragColor = vec4(texture2D(u_tex, vec2(uv.x, 1.0 - uv.y)).rgb, 1.0);
-}
-"#;

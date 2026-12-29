@@ -1,12 +1,14 @@
 pub mod live;
 pub mod player;
+pub mod ring;
 
+use ring::AtomicStereoRing;
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const RING_SIZE: usize = 4096;
+pub const RING_SIZE: usize = 8192;
 pub const FFT_SIZE: usize = 2048;
 pub const NUM_BARS: usize = 64;
 pub const WAVE_POINTS: usize = 128;
@@ -19,84 +21,86 @@ pub enum AudioSourceMode {
 
 #[derive(Clone)]
 pub struct SharedAudioBuffer {
-    samples: Arc<Mutex<VecDeque<f32>>>,
-    sample_rate: Arc<Mutex<u32>>,
+    ring: Arc<AtomicStereoRing>,
+    sample_rate: Arc<AtomicU32>,
     status: Arc<Mutex<String>>,
     callback_count: Arc<AtomicU64>,
-    last_peak: Arc<Mutex<f32>>,
+    last_peak_bits: Arc<AtomicU32>,
 }
 
 impl SharedAudioBuffer {
     pub fn new() -> Self {
-        let mut samples = VecDeque::with_capacity(RING_SIZE);
-        samples.resize(RING_SIZE, 0.0);
         Self {
-            samples: Arc::new(Mutex::new(samples)),
-            sample_rate: Arc::new(Mutex::new(48000)),
-            status: Arc::new(Mutex::new("Hazir".to_string())),
+            ring: Arc::new(AtomicStereoRing::new(RING_SIZE)),
+            sample_rate: Arc::new(AtomicU32::new(48000)),
+            status: Arc::new(Mutex::new("Hazır".to_string())),
             callback_count: Arc::new(AtomicU64::new(0)),
-            last_peak: Arc::new(Mutex::new(0.0)),
+            last_peak_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
         }
     }
 
-    pub fn push_mono(&self, data: &[f32]) {
+    #[inline]
+    pub fn push_stereo_sample(&self, l: f32, r: f32) {
+        self.ring.push_stereo(l, r);
+        let p = l.abs().max(r.abs()).clamp(0.0, 1.0);
+        self.update_peak(p);
+    }
+
+    #[inline]
+    pub fn mark_callback(&self) {
         self.callback_count.fetch_add(1, Ordering::Relaxed);
-        let mut peak = 0.0_f32;
-        if let Ok(mut buf) = self.samples.lock() {
-            for &s in data {
-                let c = s.clamp(-1.0, 1.0);
-                peak = peak.max(c.abs());
-                if buf.len() >= RING_SIZE {
-                    buf.pop_front();
-                }
-                buf.push_back(c);
+    }
+
+    #[inline]
+    fn update_peak(&self, p: f32) {
+        let mut cur = self.last_peak_bits.load(Ordering::Relaxed);
+        loop {
+            let cur_f = f32::from_bits(cur);
+            if p <= cur_f {
+                break;
             }
-        }
-        if let Ok(mut lp) = self.last_peak.lock() {
-            *lp = (*lp * 0.85).max(peak);
+            match self.last_peak_bits.compare_exchange_weak(
+                cur,
+                p.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
-    pub fn push_interleaved(&self, data: &[f32], channels: usize) {
-        if channels == 0 {
-            return;
-        }
-        self.callback_count.fetch_add(1, Ordering::Relaxed);
+    #[allow(dead_code)]
+    pub fn push_stereo_slice(&self, left: &[f32], right: &[f32]) {
+        self.mark_callback();
+        let n = left.len().min(right.len());
         let mut peak = 0.0_f32;
-        if let Ok(mut buf) = self.samples.lock() {
-            for frame in data.chunks(channels) {
-                let sum: f32 = frame.iter().copied().sum();
-                let mono = (sum / channels as f32).clamp(-1.0, 1.0);
-                peak = peak.max(mono.abs());
-                if buf.len() >= RING_SIZE {
-                    buf.pop_front();
-                }
-                buf.push_back(mono);
-            }
+        for i in 0..n {
+            let l = left[i].clamp(-1.0, 1.0);
+            let r = right[i].clamp(-1.0, 1.0);
+            peak = peak.max(l.abs().max(r.abs()));
+            self.ring.push_stereo(l, r);
         }
-        if let Ok(mut lp) = self.last_peak.lock() {
-            *lp = (*lp * 0.85).max(peak);
-        }
+        self.update_peak(peak);
     }
 
-    pub fn copy_recent(&self, out: &mut [f32]) {
-        if let Ok(buf) = self.samples.lock() {
-            let n = out.len().min(buf.len());
-            let start = buf.len() - n;
-            for (i, dst) in out.iter_mut().take(n).enumerate() {
-                *dst = buf[start + i];
-            }
-        }
+    pub fn copy_recent_stereo(&self, out_l: &mut [f32], out_r: &mut [f32]) {
+        self.ring.copy_recent_stereo(out_l, out_r);
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&self) {
+        self.ring.clear();
+        self.last_peak_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_sample_rate(&self, rate: u32) {
-        if let Ok(mut sr) = self.sample_rate.lock() {
-            *sr = rate.max(8000);
-        }
+        self.sample_rate.store(rate.max(8000), Ordering::Relaxed);
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate.lock().map(|r| *r).unwrap_or(48000)
+        self.sample_rate.load(Ordering::Relaxed).max(8000)
     }
 
     pub fn set_status(&self, msg: impl Into<String>) {
@@ -114,16 +118,20 @@ impl SharedAudioBuffer {
 
     pub fn reset_metrics(&self) {
         self.callback_count.store(0, Ordering::Relaxed);
-        if let Ok(mut lp) = self.last_peak.lock() {
-            *lp = 0.0;
-        }
+        self.last_peak_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.ring.clear();
     }
 
     pub fn peak_level(&self) -> f32 {
-        let p = self.last_peak.lock().map(|v| *v).unwrap_or(0.0);
-        if let Ok(mut lp) = self.last_peak.lock() {
-            *lp *= 0.94;
-        }
+        let bits = self.last_peak_bits.load(Ordering::Relaxed);
+        let p = f32::from_bits(bits);
+        let decayed = (p * 0.94).to_bits();
+        let _ = self.last_peak_bits.compare_exchange(
+            bits,
+            decayed,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
         p
     }
 }
@@ -131,8 +139,11 @@ impl SharedAudioBuffer {
 #[derive(Clone)]
 pub struct AudioFrame {
     pub bars: [f32; NUM_BARS],
+    pub bars_l: [f32; NUM_BARS],
     pub peaks: [f32; NUM_BARS],
     pub waveform: [f32; WAVE_POINTS],
+    pub waveform_l: [f32; WAVE_POINTS],
+    pub waveform_r: [f32; WAVE_POINTS],
     pub bass: f32,
     pub mid: f32,
     pub treble: f32,
@@ -146,8 +157,11 @@ impl Default for AudioFrame {
     fn default() -> Self {
         Self {
             bars: [0.0; NUM_BARS],
+            bars_l: [0.0; NUM_BARS],
             peaks: [0.0; NUM_BARS],
             waveform: [0.0; WAVE_POINTS],
+            waveform_l: [0.0; WAVE_POINTS],
+            waveform_r: [0.0; WAVE_POINTS],
             bass: 0.0,
             mid: 0.0,
             treble: 0.0,
@@ -162,9 +176,12 @@ impl Default for AudioFrame {
 pub struct AudioAnalyzer {
     fft: Arc<dyn rustfft::Fft<f32>>,
     window: Vec<f32>,
-    raw: Vec<f32>,
+    raw_l: Vec<f32>,
+    raw_r: Vec<f32>,
     spectrum: Vec<Complex<f32>>,
+    spectrum_l: Vec<Complex<f32>>,
     mags: Vec<f32>,
+    mags_l: Vec<f32>,
     frame: AudioFrame,
     energy_history: VecDeque<f32>,
     peak_hold: [f32; NUM_BARS],
@@ -185,9 +202,12 @@ impl AudioAnalyzer {
         Self {
             fft,
             window,
-            raw: vec![0.0; FFT_SIZE],
+            raw_l: vec![0.0; FFT_SIZE],
+            raw_r: vec![0.0; FFT_SIZE],
             spectrum: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            spectrum_l: vec![Complex::new(0.0, 0.0); FFT_SIZE],
             mags: vec![0.0; FFT_SIZE / 2],
+            mags_l: vec![0.0; FFT_SIZE / 2],
             frame: AudioFrame::default(),
             energy_history: VecDeque::with_capacity(48),
             peak_hold: [0.0; NUM_BARS],
@@ -205,15 +225,15 @@ impl AudioAnalyzer {
     }
 
     pub fn update(&mut self, buffer: &SharedAudioBuffer, dt: f32, elapsed: f32) -> &AudioFrame {
-        buffer.copy_recent(&mut self.raw);
+        buffer.copy_recent_stereo(&mut self.raw_l, &mut self.raw_r);
         let sample_rate = buffer.sample_rate() as f32;
         self.frame.time = elapsed;
         self.frame.input_level = buffer.peak_level();
 
-        // Compute current RMS for subtle auto-gain so even quiet music dances clearly.
+        // Compute peak for subtle auto-gain so even quiet music dances clearly.
         let mut raw_max = 0.0_f32;
-        for &s in &self.raw {
-            raw_max = raw_max.max(s.abs());
+        for i in 0..FFT_SIZE {
+            raw_max = raw_max.max(self.raw_l[i].abs().max(self.raw_r[i].abs()));
         }
         if raw_max > 0.002 {
             let target_norm = raw_max.clamp(0.04, 1.0);
@@ -222,26 +242,34 @@ impl AudioAnalyzer {
         }
         let eff_gain = (self.gain / self.auto_norm.max(0.08)).clamp(0.5, 14.0);
 
-        // Downsample waveform for clean smooth lines.
+        // Downsample mono and stereo L/R waveforms.
         let step = FFT_SIZE / WAVE_POINTS;
+        let wf_lerp = (dt * 24.0).clamp(0.0, 1.0);
         for i in 0..WAVE_POINTS {
             let idx = (i * step).min(FFT_SIZE - 1);
-            let target = (self.raw[idx] * eff_gain).clamp(-1.0, 1.0);
-            self.frame.waveform[i] += (target - self.frame.waveform[i]) * (dt * 24.0).clamp(0.0, 1.0);
+            let tl = (self.raw_l[idx] * eff_gain).clamp(-1.0, 1.0);
+            let tr = (self.raw_r[idx] * eff_gain).clamp(-1.0, 1.0);
+            let tm = ((tl + tr) * 0.5).clamp(-1.0, 1.0);
+            self.frame.waveform_l[i] += (tl - self.frame.waveform_l[i]) * wf_lerp;
+            self.frame.waveform_r[i] += (tr - self.frame.waveform_r[i]) * wf_lerp;
+            self.frame.waveform[i] += (tm - self.frame.waveform[i]) * wf_lerp;
         }
 
-        // Apply Hann window and run FFT.
+        // Apply Hann window and run FFT for mono mix + left channel.
         for i in 0..FFT_SIZE {
-            self.spectrum[i] = Complex::new(self.raw[i] * self.window[i] * eff_gain, 0.0);
+            let w = self.window[i] * eff_gain;
+            let mono = (self.raw_l[i] + self.raw_r[i]) * 0.5;
+            self.spectrum[i] = Complex::new(mono * w, 0.0);
+            self.spectrum_l[i] = Complex::new(self.raw_l[i] * w, 0.0);
         }
         self.fft.process(&mut self.spectrum);
+        self.fft.process(&mut self.spectrum_l);
 
-        // Compensate Hann window coherent gain (~0.5) => 4.0 / FFT_SIZE.
         let scale = 4.0 / FFT_SIZE as f32;
         for i in 0..(FFT_SIZE / 2) {
-            let mag = self.spectrum[i].norm() * scale;
             let freq_boost = 1.0 + (i as f32 / (FFT_SIZE as f32 * 0.5)).powf(0.48) * 6.5;
-            self.mags[i] = mag * freq_boost;
+            self.mags[i] = self.spectrum[i].norm() * scale * freq_boost;
+            self.mags_l[i] = self.spectrum_l[i].norm() * scale * freq_boost;
         }
 
         // Map FFT bins to logarithmically spaced visual bars (25 Hz .. 16 kHz).
@@ -259,16 +287,22 @@ impl AudioAnalyzer {
             let i1 = ((f1 / bin_hz).ceil() as usize).clamp(i0 + 1, max_bin as usize);
 
             let mut acc = 0.0_f32;
+            let mut acc_l = 0.0_f32;
             for idx in i0..i1 {
                 acc = acc.max(self.mags[idx]);
+                acc_l = acc_l.max(self.mags_l[idx]);
             }
-            let db_like = (acc * 26.0 + 1.0).ln() / 3.1;
-            let target = db_like.clamp(0.0, 1.0);
+            let target = ((acc * 26.0 + 1.0).ln() / 3.1).clamp(0.0, 1.0);
+            let target_l = ((acc_l * 26.0 + 1.0).ln() / 3.1).clamp(0.0, 1.0);
 
             let current = self.frame.bars[b];
             let speed = if target > current { 24.0 } else { 8.5 };
             let next = current + (target - current) * (dt * speed).clamp(0.0, 1.0);
             self.frame.bars[b] = next;
+
+            let cur_l = self.frame.bars_l[b];
+            let speed_l = if target_l > cur_l { 24.0 } else { 8.5 };
+            self.frame.bars_l[b] = cur_l + (target_l - cur_l) * (dt * speed_l).clamp(0.0, 1.0);
 
             if next > self.peak_hold[b] {
                 self.peak_hold[b] = next;
