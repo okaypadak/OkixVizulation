@@ -1,0 +1,15 @@
+[package]
+name = "pulse_visualizer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+macroquad = "0.4"
+cpal = "0.15"
+rustfft = "6"
+symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "ogg", "pcm", "aac", "isomp4"] }
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
