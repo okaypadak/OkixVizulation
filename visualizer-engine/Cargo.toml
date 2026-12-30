@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/viz-contract",
+    "crates/viz-package",
+    "crates/viz-audio",
+    "crates/viz-runtime",
+    "crates/viz-render",
+    "crates/viz-capture",
+    "crates/viz-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rustfft = "6"
+symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "ogg", "pcm", "aac", "isomp4"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

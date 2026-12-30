@@ -601,7 +601,7 @@ pub fn draw_hud(state: &HudState<'_>) -> UiAction {
     let row_3d_y = row_2d_y + 39.0;
     let badge_w = 34.0;
     let start_x = 26.0 + badge_w + 8.0;
-    let gap = 5.0;
+    let gap = if w < 1024.0 { 2.0 } else { 5.0 };
     let total_w = (w - start_x - 26.0).max(320.0);
 
     let active_idx = state.registry.active_index();
@@ -618,7 +618,7 @@ pub fn draw_hud(state: &HudState<'_>) -> UiAction {
     );
     if !list_2d.is_empty() {
         let pill_w_2d =
-            ((total_w - gap * (list_2d.len() - 1) as f32) / list_2d.len() as f32).max(46.0);
+            (total_w - gap * (list_2d.len() - 1) as f32) / list_2d.len() as f32;
         for (i, item) in list_2d.iter().enumerate() {
             let tx = start_x + i as f32 * (pill_w_2d + gap);
             let active = item.index == active_idx;
@@ -650,7 +650,7 @@ pub fn draw_hud(state: &HudState<'_>) -> UiAction {
     );
     if !list_3d.is_empty() {
         let pill_w_3d =
-            ((total_w - gap * (list_3d.len() - 1) as f32) / list_3d.len() as f32).max(46.0);
+            (total_w - gap * (list_3d.len() - 1) as f32) / list_3d.len() as f32;
         for (i, item) in list_3d.iter().enumerate() {
             let tx = start_x + i as f32 * (pill_w_3d + gap);
             let active = item.index == active_idx;
@@ -753,10 +753,31 @@ fn pill_button_tinted(
     draw_rectangle_lines(x, y, w, h, 1.0, with_alpha(border, alpha));
 
     let font_size: u16 = if w < 62.0 { 12 } else { 13 };
-    let dims = measure_text(label, font, font_size, 1.0);
-    let tx = x + (w - dims.width) * 0.5;
-    let ty = y + (h + dims.offset_y) * 0.5 - 1.0;
-    draw_ui_text(label, tx, ty, font_size, with_alpha(text_col, alpha), font);
+    let available = (w - 6.0).max(1.0);
+    let draw_label = |text: &str, center_y: f32| {
+        let dims = measure_text(text, font, font_size, 1.0);
+        let scale = (available / dims.width.max(1.0)).min(1.0);
+        draw_text_ex(
+            text,
+            (x + (w - dims.width * scale) * 0.5).round(),
+            (center_y + dims.offset_y * scale * 0.5 - 1.0).round(),
+            TextParams {
+                font,
+                font_size,
+                font_scale: scale,
+                color: with_alpha(text_col, alpha),
+                ..Default::default()
+            },
+        );
+    };
+    let center_y = y + h * 0.5;
+    let wrap = h >= 32.0 && measure_text(label, font, font_size, 1.0).width > available;
+    if let Some((first, second)) = label.split_once(' ').filter(|_| wrap) {
+        draw_label(first, center_y - 7.0);
+        draw_label(second, center_y + 7.0);
+    } else {
+        draw_label(label, center_y);
+    }
 
     hover && clicked
 }

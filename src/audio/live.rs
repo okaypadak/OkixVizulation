@@ -13,61 +13,50 @@ pub struct CaptureCandidate {
 pub struct LiveAudioCapture {
     _stream: Option<Stream>,
     pub device_index: usize,
-    pub total_devices: usize,
+    pub is_loopback: bool,
     pub device_name: String,
 }
 
 impl LiveAudioCapture {
-    #[allow(dead_code)]
-    pub fn start(buffer: SharedAudioBuffer) -> Self {
-        Self::start_index(buffer, 0)
+    // Startup and the Live button must never fall back to a microphone.
+    pub fn system(buffer: SharedAudioBuffer, preferred: &str) -> Self {
+        Self::by_name(buffer, preferred, true)
     }
 
-    pub fn start_by_name(buffer: SharedAudioBuffer, preferred_name: Option<&str>) -> Self {
-        if let Some(name) = preferred_name {
-            if !name.is_empty() {
-                let candidates = list_candidates();
-                if let Some(idx) = candidates.iter().position(|c| c.label == name) {
-                    return Self::start_index(buffer, idx);
-                }
-            }
-        }
-        Self::start_index(buffer, 0)
+    pub fn by_name(buffer: SharedAudioBuffer, name: &str, loopback: bool) -> Self {
+        let candidates = list_candidates();
+        let index = candidates
+            .iter()
+            .position(|c| c.is_loopback == loopback && c.label == name);
+        // If a manually selected input disappeared, return to system audio.
+        Self::open(
+            buffer,
+            &candidates,
+            index.unwrap_or(0),
+            loopback || index.is_none(),
+        )
     }
 
     pub fn start_next(buffer: SharedAudioBuffer, current_index: usize) -> Self {
-        let count = list_candidates().len();
-        if count == 0 {
-            buffer.set_status("Canlı ses cihazı bulunamadı - dosya açabilirsiniz");
-            return Self {
-                _stream: None,
-                device_index: 0,
-                total_devices: 0,
-                device_name: String::new(),
-            };
-        }
-        let next = (current_index + 1) % count;
-        Self::start_index(buffer, next)
+        let candidates = list_candidates();
+        Self::open(buffer, &candidates, current_index + 1, false)
     }
 
-    pub fn start_index(buffer: SharedAudioBuffer, index: usize) -> Self {
+    fn open(
+        buffer: SharedAudioBuffer,
+        candidates: &[CaptureCandidate],
+        index: usize,
+        system_only: bool,
+    ) -> Self {
         buffer.reset_metrics();
-        let candidates = list_candidates();
         let total = candidates.len();
-
-        if total == 0 {
-            buffer.set_status("Canlı ses cihazı bulunamadı - dosya açabilirsiniz");
-            return Self {
-                _stream: None,
-                device_index: 0,
-                total_devices: 0,
-                device_name: String::new(),
-            };
-        }
 
         for offset in 0..total {
             let idx = (index + offset) % total;
             let cand = &candidates[idx];
+            if system_only && !cand.is_loopback {
+                continue;
+            }
             buffer.set_sample_rate(cand.config.sample_rate.0);
             if let Some(stream) = build_capture_stream(
                 &cand.device,
@@ -101,7 +90,7 @@ impl LiveAudioCapture {
                     return Self {
                         _stream: Some(stream),
                         device_index: idx,
-                        total_devices: total,
+                        is_loopback: cand.is_loopback,
                         device_name: cand.label.clone(),
                     };
                 }
@@ -112,7 +101,7 @@ impl LiveAudioCapture {
         Self {
             _stream: None,
             device_index: 0,
-            total_devices: total,
+            is_loopback: true,
             device_name: String::new(),
         }
     }

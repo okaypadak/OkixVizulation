@@ -1,4 +1,5 @@
 pub mod live;
+mod motion;
 pub mod player;
 pub mod ring;
 
@@ -150,6 +151,8 @@ pub struct AudioFrame {
     pub energy: f32,
     pub beat: f32,
     pub time: f32,
+    pub motion: f32,
+    pub swell: f32,
     pub input_level: f32,
 }
 
@@ -168,6 +171,8 @@ impl Default for AudioFrame {
             energy: 0.0,
             beat: 0.0,
             time: 0.0,
+            motion: 0.0,
+            swell: 0.0,
             input_level: 0.0,
         }
     }
@@ -183,6 +188,9 @@ pub struct AudioAnalyzer {
     mags: Vec<f32>,
     mags_l: Vec<f32>,
     frame: AudioFrame,
+    motion: motion::Motion,
+    last_callback: u64,
+    stale_time: f32,
     energy_history: VecDeque<f32>,
     peak_hold: [f32; NUM_BARS],
     gain: f32,
@@ -209,6 +217,9 @@ impl AudioAnalyzer {
             mags: vec![0.0; FFT_SIZE / 2],
             mags_l: vec![0.0; FFT_SIZE / 2],
             frame: AudioFrame::default(),
+            motion: motion::Motion::default(),
+            last_callback: 0,
+            stale_time: 0.0,
             energy_history: VecDeque::with_capacity(48),
             peak_hold: [0.0; NUM_BARS],
             gain: 1.35,
@@ -224,16 +235,43 @@ impl AudioAnalyzer {
         self.gain
     }
 
-    pub fn update(&mut self, buffer: &SharedAudioBuffer, dt: f32, elapsed: f32) -> &AudioFrame {
+    pub fn update(&mut self, buffer: &SharedAudioBuffer, dt: f32, speed: f32) -> &AudioFrame {
         buffer.copy_recent_stereo(&mut self.raw_l, &mut self.raw_r);
         let sample_rate = buffer.sample_rate() as f32;
-        self.frame.time = elapsed;
+
         self.frame.input_level = buffer.peak_level();
 
         // Compute peak for subtle auto-gain so even quiet music dances clearly.
         let mut raw_max = 0.0_f32;
         for i in 0..FFT_SIZE {
             raw_max = raw_max.max(self.raw_l[i].abs().max(self.raw_r[i].abs()));
+        }
+        // A paused player or stopped loopback stream can leave a full, stale FFT window.
+        let callback = buffer.callback_count.load(Ordering::Relaxed);
+        self.stale_time = if callback == self.last_callback {
+            self.stale_time + dt
+        } else {
+            0.0
+        };
+        self.last_callback = callback;
+        // Gate before automatic gain. A DC offset or a few noisy samples should
+        // not keep the animation alive. Measure both channels independently.
+        let power = |samples: &[f32]| {
+            let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+            samples.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / samples.len() as f32
+        };
+        let rms = power(&self.raw_l).max(power(&self.raw_r)).sqrt();
+        let threshold = if self.motion.is_active() { 0.0012 } else { 0.0025 };
+        if self.stale_time >= 0.06 || rms < threshold {
+            let moving = self.motion.output.motion > 0.0;
+            self.motion.update(None, dt, speed);
+            self.motion.output.input_level = self.frame.input_level;
+            if moving && self.motion.output.motion == 0.0 {
+                self.frame = AudioFrame::default();
+                self.peak_hold.fill(0.0);
+                self.energy_history.clear();
+            }
+            return &self.motion.output;
         }
         if raw_max > 0.002 {
             let target_norm = raw_max.clamp(0.04, 1.0);
@@ -340,6 +378,6 @@ impl AudioAnalyzer {
             self.frame.beat = (self.frame.beat - dt * 3.8).max(0.0);
         }
 
-        &self.frame
+        self.motion.update(Some(&self.frame), dt, speed)
     }
 }

@@ -1,4 +1,7 @@
 /target/
+**/target/
+**/__pycache__/
+*.pyc
 **/*.rs.bk
 *.pdb
 .DS_Store

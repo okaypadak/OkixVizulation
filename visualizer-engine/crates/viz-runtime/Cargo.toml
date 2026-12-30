@@ -1,0 +1,10 @@
+[package]
+name = "viz-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+viz-contract = { path = "../viz-contract" }
+viz-audio = { path = "../viz-audio" }
+viz-package = { path = "../viz-package" }
+uuid.workspace = true

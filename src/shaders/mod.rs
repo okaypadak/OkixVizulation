@@ -117,7 +117,44 @@ void main() {
 }
 "#;
 
+#[derive(Default)]
+struct Rhythm {
+    time: f32,
+    travel: f32,
+    bass_avg: f32,
+    beat: f32,
+    hit: Option<f32>,
+}
+
+impl Rhythm {
+    fn update(&mut self, f: &AudioFrame) {
+        if f.time <= 0.0 || f.time < self.time {
+            *self = Self::default();
+        }
+        let dt = f.time - self.time;
+        self.time = f.time;
+        let onset = f.beat > 0.6 && self.beat <= 0.6;
+        self.beat = f.beat;
+        let attack = f.bass - self.bass_avg;
+        self.bass_avg += attack * (1.0 - (-dt / 0.14).exp());
+        if (onset || attack > 0.13) && self.age() > 0.22 {
+            self.hit = Some(f.time);
+        }
+        // Integrate velocity so changes in bass never teleport the drops.
+        self.travel += dt * (0.22 + 1.65 * f.bass + 1.45 * self.pulse());
+    }
+
+    fn age(&self) -> f32 {
+        self.hit.map_or(1.0, |at| (self.time - at).min(1.0))
+    }
+
+    fn pulse(&self) -> f32 {
+        (1.0 - self.age() / 0.24).max(0.0).powi(2)
+    }
+}
+
 pub struct ShaderEngine {
+    rhythm: Rhythm,
     fft_image: Image,
     fft_texture: Texture2D,
     composite_mat: Material,
@@ -149,6 +186,7 @@ impl ShaderEngine {
         .expect("composite shader compile failed");
 
         Self {
+            rhythm: Rhythm::default(),
             fft_image,
             fft_texture,
             composite_mat,
@@ -171,6 +209,8 @@ impl ShaderEngine {
                 UniformDesc::new("u_mid", UniformType::Float1),
                 UniformDesc::new("u_treble", UniformType::Float1),
                 UniformDesc::new("u_energy", UniformType::Float1),
+                UniformDesc::new("u_swell", UniformType::Float1),
+                UniformDesc::new("u_rhythm", UniformType::Float3),
                 UniformDesc::new("u_beat", UniformType::Float1),
             ],
             textures: vec!["u_fft".to_string()],
@@ -201,6 +241,7 @@ impl ShaderEngine {
     ///   row 0 (v ~ 0.25): R = spectrum, G = peak hold, B = left spectrum
     ///   row 1 (v ~ 0.75): R = mono waveform, G = left waveform, B = right waveform
     pub fn update_audio_texture(&mut self, frame: &AudioFrame) {
+        self.rhythm.update(frame);
         let wave_len = frame.waveform.len();
         for x in 0..NUM_BARS {
             let spec = frame.bars[x].clamp(0.0, 1.0);
@@ -226,7 +267,15 @@ impl ShaderEngine {
         mat.set_uniform("u_mid", frame.mid);
         mat.set_uniform("u_treble", frame.treble);
         mat.set_uniform("u_energy", frame.energy);
+        mat.set_uniform("u_swell", frame.swell);
         mat.set_uniform("u_beat", frame.beat);
+        let r = &self.rhythm;
+        let rhythm = if frame.time > 0.0 {
+            vec3(r.travel, r.pulse(), r.age())
+        } else {
+            vec3(0.0, 0.0, 1.0)
+        };
+        mat.set_uniform("u_rhythm", rhythm);
         mat.set_texture("u_fft", self.fft_texture.clone());
 
         gl_use_material(mat);
@@ -269,5 +318,47 @@ impl ShaderEngine {
         gl_use_material(&self.composite_mat);
         draw_rectangle(0.0, 0.0, w, h, WHITE);
         gl_use_default_material();
+    }
+}
+
+#[cfg(test)]
+mod rhythm_tests {
+    use super::*;
+
+    #[test]
+    fn bass_accelerates_rain_and_held_beats_pulse_once() {
+        for fps in [30, 60, 144] {
+            let mut r = Rhythm::default();
+            let mut f = AudioFrame::default();
+            let dt = 1.0 / fps as f32;
+            for i in 1..=fps {
+                f.time = i as f32 * dt;
+                r.update(&f);
+            }
+            let slow = r.travel;
+            f.bass = 0.65;
+            for i in 1..=fps {
+                f.time = 1.0 + i as f32 * dt;
+                r.update(&f);
+                if i == 1 {
+                    assert_eq!(r.pulse(), 1.0);
+                    assert!((r.travel - slow - 2.7425 * dt).abs() < 0.001);
+                }
+            }
+            assert!(r.travel > 5.0 * slow);
+            assert_eq!(r.pulse(), 0.0);
+            f.beat = 1.0;
+            for i in 1..=fps {
+                f.time = 2.0 + i as f32 * dt;
+                r.update(&f);
+                if i == 1 {
+                    assert_eq!(r.pulse(), 1.0);
+                }
+            }
+            assert_eq!(r.pulse(), 0.0);
+            r.update(&AudioFrame::default());
+            assert_eq!(r.travel, 0.0);
+            assert_eq!(r.pulse(), 0.0);
+        }
     }
 }

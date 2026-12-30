@@ -1,0 +1,9 @@
+[package]
+name = "viz-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+viz-contract = { path = "../viz-contract" }
+viz-package = { path = "../viz-package" }
+viz-runtime = { path = "../viz-runtime" }

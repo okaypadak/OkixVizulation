@@ -1,3 +1,7 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod tray;
 mod audio;
 mod fullscreen;
 mod icon;
@@ -32,12 +36,35 @@ fn window_conf() -> Conf {
     }
 }
 
-#[macroquad::main(window_conf)]
-async fn main() {
+fn main() {
+    #[cfg(windows)]
+    let tray = {
+        let hidden = std::env::args_os().nth(1).is_some_and(|arg| arg == "--tray");
+        if (hidden || std::env::args_os().len() == 1) && tray::activate_existing(hidden) {
+            return;
+        }
+        let tray = tray::Tray::start();
+        if hidden && tray.as_ref().is_some_and(|t| !t.wait_for_open()) {
+            return;
+        }
+        tray
+    };
+    #[cfg(windows)]
+    let app = run(tray);
+    #[cfg(not(windows))]
+    let app = run();
+    macroquad::Window::from_config(window_conf(), app);
+}
+
+async fn run(#[cfg(windows)] mut tray: Option<tray::Tray>) {
+    #[cfg(windows)]
+    if let Some(t) = &mut tray {
+        t.attach();
+    }
     let mut cfg = AppSettings::load();
     let fonts = UiFonts::load().await;
     let mut shader_engine = ShaderEngine::new();
-    let mut registry = ThemeRegistry::new(&shader_engine, Some(&cfg.theme_id));
+    let mut registry = ThemeRegistry::new(Some(&cfg.theme_id));
     let audio_buffer = SharedAudioBuffer::new();
     let mut analyzer = AudioAnalyzer::new();
     analyzer.set_gain(cfg.gain);
@@ -51,21 +78,13 @@ async fn main() {
     let mut recorder = VideoRecorder::new();
 
     let mut source_mode = AudioSourceMode::LiveSystem;
-    let preferred_dev = if cfg.last_device.is_empty() {
-        None
-    } else {
-        Some(cfg.last_device.as_str())
-    };
-    let mut live_capture: Option<LiveAudioCapture> = Some(LiveAudioCapture::start_by_name(
-        audio_buffer.clone(),
-        preferred_dev,
-    ));
+    let capture = LiveAudioCapture::system(audio_buffer.clone(), &cfg.last_device);
+    if !cfg.last_device.is_empty() && capture.device_name != cfg.last_device {
+        cfg.last_device.clear();
+        cfg.save();
+    }
+    let mut live_capture = Some(capture);
     let mut file_player: Option<FileAudioPlayer> = None;
-
-    // Auto-detect active audio device if the starting device stays completely silent.
-    let mut auto_probe_enabled = cfg.last_device.is_empty();
-    let mut silence_timer = 0.0_f32;
-    let mut probe_attempts = 0_usize;
 
     let mut hud_enabled = true;
     let mut hud_alpha = 1.0_f32;
@@ -73,13 +92,13 @@ async fn main() {
     let mut prev_mouse = mouse_position();
 
     let mut fs_state = FullscreenState::new();
-    let mut visual_time = 0.0_f32;
     let mut real_time = 0.0_f32;
     let mut last_click_time = -1.0_f32;
 
     // Optional CLI arguments: open files / folder immediately as playlist.
-    let args: Vec<std::path::PathBuf> = std::env::args()
+    let args: Vec<std::path::PathBuf> = std::env::args_os()
         .skip(1)
+        .filter(|arg| arg != "--tray")
         .map(std::path::PathBuf::from)
         .collect();
     if !args.is_empty() {
@@ -88,17 +107,55 @@ async fn main() {
                 live_capture = None;
                 file_player = Some(player);
                 source_mode = AudioSourceMode::FilePlayback;
-                auto_probe_enabled = false;
             }
         }
     }
 
     let mut save_dirty = false;
 
+    #[cfg(windows)]
+    let mut suspended_device = None;
     loop {
+        // Auto-advance playlist when current track finishes.
+        if let Some(p) = &file_player {
+            if p.state.is_finished() && !p.state.is_paused() {
+                if let Some(next_path) = playlist.next_track() {
+                    if let Ok(player) =
+                        FileAudioPlayer::open(&next_path, audio_buffer.clone(), volume)
+                    {
+                        file_player = Some(player);
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some(t) = &tray {
+            match t.update(recorder.is_recording()) {
+                tray::State::Exit => break,
+                tray::State::Idle => {
+                    if let Some(capture) = live_capture.take() {
+                        suspended_device = Some((capture.device_name.clone(), capture.is_loopback));
+                    }
+                    next_frame().await;
+                    continue;
+                }
+                tray::State::Opened => {
+                    if let Some((device, loopback)) = suspended_device.take() {
+                        live_capture = Some(LiveAudioCapture::by_name(
+                            audio_buffer.clone(),
+                            &device,
+                            loopback,
+                        ));
+                    }
+                    idle_timer = 0.0;
+                    hud_enabled = !fs_state.is_fullscreen();
+                }
+                tray::State::Visible => {}
+            }
+        }
         let dt = get_frame_time().min(0.05);
         real_time += dt;
-        visual_time += dt * speed;
 
         // Track user activity for smooth auto-hiding HUD.
         let cur_mouse = mouse_position();
@@ -132,22 +189,8 @@ async fn main() {
                         live_capture = None;
                         file_player = Some(player);
                         source_mode = AudioSourceMode::FilePlayback;
-                        auto_probe_enabled = false;
                     }
                     Err(e) => audio_buffer.set_status(format!("Dosya hatası: {}", e)),
-                }
-            }
-        }
-
-        // Auto-advance playlist when current track finishes.
-        if let Some(p) = &file_player {
-            if p.state.is_finished() && !p.state.is_paused() {
-                if let Some(next_path) = playlist.next_track() {
-                    if let Ok(player) =
-                        FileAudioPlayer::open(&next_path, audio_buffer.clone(), volume)
-                    {
-                        file_player = Some(player);
-                    }
                 }
             }
         }
@@ -220,21 +263,19 @@ async fn main() {
         }
         if is_key_pressed(KeyCode::L) {
             file_player = None;
-            let cap = LiveAudioCapture::start_by_name(audio_buffer.clone(), None);
-            cfg.last_device = cap.device_name.clone();
+            let cap = LiveAudioCapture::system(audio_buffer.clone(), "");
+            cfg.last_device.clear();
             live_capture = Some(cap);
             source_mode = AudioSourceMode::LiveSystem;
-            auto_probe_enabled = true;
-            silence_timer = 0.0;
-            probe_attempts = 0;
             save_dirty = true;
         }
         if is_key_pressed(KeyCode::D) && source_mode == AudioSourceMode::LiveSystem {
             let cur_idx = live_capture.as_ref().map(|c| c.device_index).unwrap_or(0);
             let cap = LiveAudioCapture::start_next(audio_buffer.clone(), cur_idx);
-            cfg.last_device = cap.device_name.clone();
+            if cap.is_loopback {
+                cfg.last_device.clone_from(&cap.device_name);
+            }
             live_capture = Some(cap);
-            auto_probe_enabled = false;
             save_dirty = true;
         }
         if is_key_pressed(KeyCode::O) {
@@ -245,7 +286,6 @@ async fn main() {
                             live_capture = None;
                             file_player = Some(player);
                             source_mode = AudioSourceMode::FilePlayback;
-                            auto_probe_enabled = false;
                         }
                         Err(e) => audio_buffer.set_status(format!("Dosya hatası: {}", e)),
                     }
@@ -274,8 +314,10 @@ async fn main() {
             }
         }
 
-        // DJ auto-cycle timer.
-        if dj_mode {
+        let frame = analyzer.update(&audio_buffer, dt, speed).clone();
+
+        // Leave the selected theme at rest during silence.
+        if dj_mode && frame.motion > 0.0 {
             dj_timer += dt;
             if dj_timer >= cfg.dj_interval_secs {
                 dj_timer = 0.0;
@@ -286,37 +328,7 @@ async fn main() {
         }
 
         // Update FFT and GPU texture.
-        let frame = analyzer.update(&audio_buffer, dt, visual_time).clone();
         shader_engine.update_audio_texture(&frame);
-
-        // Automatic silent device probe on startup (tries each candidate once until audio is detected).
-        if auto_probe_enabled && source_mode == AudioSourceMode::LiveSystem {
-            if frame.input_level > 0.004 {
-                // Found active device with real audio! Remember it.
-                auto_probe_enabled = false;
-                if let Some(cap) = &live_capture {
-                    cfg.last_device = cap.device_name.clone();
-                    save_dirty = true;
-                }
-            } else {
-                silence_timer += dt;
-                if silence_timer >= 1.25 {
-                    silence_timer = 0.0;
-                    if let Some(cap) = &live_capture {
-                        if probe_attempts + 1 < cap.total_devices {
-                            probe_attempts += 1;
-                            let next_cap = LiveAudioCapture::start_next(
-                                audio_buffer.clone(),
-                                cap.device_index,
-                            );
-                            live_capture = Some(next_cap);
-                        } else {
-                            auto_probe_enabled = false;
-                        }
-                    }
-                }
-            }
-        }
 
         let w = screen_width();
         let h = screen_height();
@@ -356,22 +368,20 @@ async fn main() {
             }
             UiAction::SwitchToLive => {
                 file_player = None;
-                let cap = LiveAudioCapture::start_by_name(audio_buffer.clone(), None);
-                cfg.last_device = cap.device_name.clone();
+                let cap = LiveAudioCapture::system(audio_buffer.clone(), "");
+                cfg.last_device.clear();
                 live_capture = Some(cap);
                 source_mode = AudioSourceMode::LiveSystem;
-                auto_probe_enabled = true;
-                silence_timer = 0.0;
-                probe_attempts = 0;
                 save_dirty = true;
             }
             UiAction::NextAudioDevice => {
                 let cur_idx = live_capture.as_ref().map(|c| c.device_index).unwrap_or(0);
                 let cap = LiveAudioCapture::start_next(audio_buffer.clone(), cur_idx);
-                cfg.last_device = cap.device_name.clone();
+                if cap.is_loopback {
+                    cfg.last_device.clone_from(&cap.device_name);
+                }
                 live_capture = Some(cap);
                 source_mode = AudioSourceMode::LiveSystem;
-                auto_probe_enabled = false;
                 save_dirty = true;
             }
             UiAction::OpenAudioFile => {
@@ -382,7 +392,6 @@ async fn main() {
                                 live_capture = None;
                                 file_player = Some(player);
                                 source_mode = AudioSourceMode::FilePlayback;
-                                auto_probe_enabled = false;
                             }
                             Err(e) => audio_buffer.set_status(format!("Dosya hatası: {}", e)),
                         }

@@ -1458,6 +1458,7 @@ dependencies = [
  "rfd",
  "rustfft",
  "symphonia",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

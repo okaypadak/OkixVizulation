@@ -1,0 +1,9 @@
+[package]
+name = "viz-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+viz-contract = { path = "../viz-contract" }
+rustfft.workspace = true
+symphonia.workspace = true

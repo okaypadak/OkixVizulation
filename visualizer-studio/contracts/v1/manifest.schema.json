@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://visualizer.local/contracts/v1/manifest.schema.json",
+  "title": "Visualizer Package Format (VPF) Manifest v1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "formatVersion",
+    "id",
+    "revision",
+    "title",
+    "scene",
+    "assets",
+    "requiredCapabilities",
+    "render",
+    "timeline",
+    "controls",
+    "bindings",
+    "effects"
+  ],
+  "properties": {
+    "formatVersion": {
+      "type": "string",
+      "pattern": "^1\\.0\\.[0-9]+$",
+      "description": "VPF SemVer version. v1.0 readers accept 1.0.x only."
+    },
+    "id": {
+      "$ref": "#/$defs/slug"
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2048,
+      "default": ""
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sceneIndex"],
+      "properties": {
+        "path": { "const": "scene.glb" },
+        "sceneIndex": { "const": 0 }
+      }
+    },
+    "assets": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": { "$ref": "#/$defs/asset" }
+    },
+    "requiredCapabilities": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_.-]*@[1-9][0-9]*$"
+      }
+    },
+    "render": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "camera",
+        "backgroundLinear",
+        "exposureEv",
+        "toneMapping",
+        "bloom",
+        "preferredAspect"
+      ],
+      "properties": {
+        "camera": { "$ref": "#/$defs/uuid" },
+        "backgroundLinear": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "number", "minimum": 0, "maximum": 16 }
+        },
+        "exposureEv": { "type": "number", "minimum": -8, "maximum": 8 },
+        "toneMapping": { "enum": ["aces_fitted", "neutral"] },
+        "bloom": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "intensity"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "intensity": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "preferredAspect": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "integer", "minimum": 1, "maximum": 32 }
+        }
+      }
+    },
+    "timeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["durationSeconds", "loop", "clips"],
+      "properties": {
+        "durationSeconds": { "type": "number", "exclusiveMinimum": 0, "maximum": 3600 },
+        "loop": { "type": "boolean" },
+        "clips": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/clip" }
+        }
+      }
+    },
+    "controls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sensitivity", "seed"],
+      "properties": {
+        "sensitivity": { "type": "number", "minimum": 0, "maximum": 4 },
+        "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "bindings": {
+      "type": "array",
+      "maxItems": 512,
+      "items": { "$ref": "#/$defs/binding" }
+    },
+    "effects": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/effect" }
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "bytes", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 536870912
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "clip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "animationIndex", "startSeconds", "endSeconds", "speed", "repeat"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "animationIndex": { "type": "integer", "minimum": 0, "maximum": 100000 },
+        "startSeconds": { "type": "number", "minimum": 0, "maximum": 3600 },
+        "endSeconds": { "type": "number", "exclusiveMinimum": 0, "maximum": 3600 },
+        "speed": { "type": "number", "exclusiveMinimum": 0, "maximum": 4 },
+        "repeat": { "type": "boolean" }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "target",
+        "input",
+        "mode",
+        "inputRange",
+        "outputRange",
+        "curve",
+        "attackMs",
+        "releaseMs"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["node", "property"],
+              "properties": {
+                "node": { "$ref": "#/$defs/uuid" },
+                "property": {
+                  "enum": [
+                    "scale.uniform",
+                    "rotation.x",
+                    "rotation.y",
+                    "rotation.z",
+                    "translation.x",
+                    "translation.y",
+                    "translation.z",
+                    "material.emissionMultiplier",
+                    "light.intensityMultiplier"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["effect", "property"],
+              "properties": {
+                "effect": { "$ref": "#/$defs/slug" },
+                "property": {
+                  "enum": ["spawnRate", "burstCount"]
+                }
+              }
+            }
+          ]
+        },
+        "input": {
+          "enum": [
+            "audio.sub",
+            "audio.bass",
+            "audio.lowMid",
+            "audio.mid",
+            "audio.highMid",
+            "audio.high",
+            "audio.rms",
+            "audio.kick",
+            "audio.onset"
+          ]
+        },
+        "mode": { "enum": ["set", "add", "multiply"] },
+        "inputRange": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        },
+        "outputRange": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number" }
+        },
+        "curve": { "enum": ["linear", "ease_in", "ease_out", "smoothstep"] },
+        "attackMs": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "releaseMs": { "type": "number", "minimum": 0, "maximum": 10000 }
+      }
+    },
+    "effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "anchor", "params"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "type": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.-]*@[1-9][0-9]*$"
+        },
+        "anchor": { "$ref": "#/$defs/uuid" },
+        "params": { "type": "object" }
+      }
+    }
+  }
+}

@@ -1,0 +1,156 @@
+{
+  "contractVersion": "1.0.0",
+  "supportedFormatVersions": ["1.0.0"],
+  "limits": {
+    "manifestMaxBytes": 1048576,
+    "packageMaxBytes": 536870912,
+    "uncompressedMaxBytes": 1073741824,
+    "maxEntries": 128,
+    "sceneGlbMaxBytes": 536870912,
+    "maxPathLength": 160,
+    "maxNodes": 4096,
+    "maxTriangles": 2000000,
+    "maxTextures": 128,
+    "maxTextureDimension": 4096,
+    "maxDecodedTextureBytes": 536870912,
+    "maxTotalParticleCapacity": 200000,
+    "maxBindings": 512,
+    "maxEffects": 64,
+    "maxClips": 32
+  },
+  "capabilities": {
+    "gltf.core@1": { "status": "supported", "tier": "mvp" },
+    "gltf.lights@1": { "status": "supported", "tier": "p1" },
+    "binding.scalar@1": { "status": "supported", "tier": "mvp" },
+    "material.emission@1": { "status": "supported", "tier": "mvp" },
+    "post.bloom@1": { "status": "supported", "tier": "mvp" },
+    "particle.ring@1": { "status": "supported", "tier": "p1" },
+    "particle.burst@1": { "status": "planned", "tier": "p2" },
+    "material.displace@1": { "status": "planned", "tier": "p2" },
+    "post.chromatic@1": { "status": "planned", "tier": "p2" },
+    "post.motionblur@1": { "status": "planned", "tier": "p2" },
+    "audio.beat@1": { "status": "planned", "tier": "p2" }
+  },
+  "allowedGltfExtensionsRequired": [
+    "KHR_lights_punctual",
+    "KHR_materials_emissive_strength"
+  ],
+  "properties": {
+    "scale.uniform": {
+      "targetKind": "node",
+      "mode": "multiply",
+      "min": 0.01,
+      "max": 20.0,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "rotation.x": {
+      "targetKind": "node",
+      "mode": "add",
+      "min": -6.283185307179586,
+      "max": 6.283185307179586,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "rotation.y": {
+      "targetKind": "node",
+      "mode": "add",
+      "min": -6.283185307179586,
+      "max": 6.283185307179586,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "rotation.z": {
+      "targetKind": "node",
+      "mode": "add",
+      "min": -6.283185307179586,
+      "max": 6.283185307179586,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "translation.x": {
+      "targetKind": "node",
+      "mode": "add",
+      "min": -100.0,
+      "max": 100.0,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "translation.y": {
+      "targetKind": "node",
+      "mode": "add",
+      "min": -100.0,
+      "max": 100.0,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "translation.z": {
+      "targetKind": "node",
+      "mode": "add",
+      "min": -100.0,
+      "max": 100.0,
+      "requiredCapability": "binding.scalar@1"
+    },
+    "material.emissionMultiplier": {
+      "targetKind": "node",
+      "mode": "set",
+      "min": 0.0,
+      "max": 32.0,
+      "requiredCapability": "material.emission@1"
+    },
+    "light.intensityMultiplier": {
+      "targetKind": "node",
+      "mode": "set",
+      "min": 0.0,
+      "max": 16.0,
+      "requiredCapability": "gltf.lights@1"
+    },
+    "spawnRate": {
+      "targetKind": "effect",
+      "mode": "set",
+      "min": 0.0,
+      "max": 100000.0,
+      "requiredCapability": "particle.ring@1"
+    },
+    "burstCount": {
+      "targetKind": "effect",
+      "mode": "set",
+      "min": 0.0,
+      "max": 10000.0,
+      "requiredCapability": "particle.burst@1"
+    }
+  },
+  "effects": {
+    "particle.ring@1": {
+      "status": "supported",
+      "requiredParams": [
+        "radius",
+        "capacity",
+        "spawnRate",
+        "lifetimeSeconds",
+        "speed",
+        "size",
+        "colorLinear"
+      ],
+      "params": {
+        "radius": { "type": "number", "exclusiveMin": 0.0, "max": 100.0 },
+        "capacity": { "type": "integer", "min": 1, "max": 200000 },
+        "spawnRate": { "type": "number", "min": 0.0, "max": 100000.0 },
+        "lifetimeSeconds": { "type": "number", "exclusiveMin": 0.0, "max": 60.0 },
+        "speed": { "type": "number", "min": 0.0, "max": 100.0 },
+        "size": { "type": "number", "exclusiveMin": 0.0, "max": 10.0 },
+        "colorLinear": { "type": "colorLinear3", "min": 0.0, "max": 16.0 }
+      }
+    }
+  },
+  "errorCodes": [
+    "VIZ_VERSION_UNSUPPORTED",
+    "VIZ_SCHEMA_INVALID",
+    "VIZ_ZIP_PATH_INVALID",
+    "VIZ_PACKAGE_LIMIT",
+    "VIZ_ASSET_MISSING",
+    "VIZ_ASSET_HASH_MISMATCH",
+    "VIZ_GLB_INVALID",
+    "VIZ_DUPLICATE_ID",
+    "VIZ_TARGET_MISSING",
+    "VIZ_BINDING_CONFLICT",
+    "VIZ_PROPERTY_UNSUPPORTED",
+    "VIZ_CAPABILITY_UNSUPPORTED",
+    "VIZ_BUDGET_EXCEEDED",
+    "VIZ_UNSUPPORTED_BLENDER_FEATURE"
+  ]
+}

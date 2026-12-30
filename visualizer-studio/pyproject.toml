@@ -1,0 +1,9 @@
+[project]
+name = "visualizer-studio"
+version = "0.1.0"
+description = "Blender authoring, packaging, and validation tools for Visualizer Package Format (VPF) v1.0"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+schema = ["jsonschema>=4.20"]
+dev = ["pytest>=8.0"]

@@ -1,0 +1,21 @@
+[package]
+name = "viz-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "visualizer-engine"
+path = "src/main.rs"
+
+[dependencies]
+viz-contract = { path = "../viz-contract" }
+viz-package = { path = "../viz-package" }
+viz-audio = { path = "../viz-audio" }
+viz-runtime = { path = "../viz-runtime" }
+viz-render = { path = "../viz-render" }
+viz-capture = { path = "../viz-capture" }
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
