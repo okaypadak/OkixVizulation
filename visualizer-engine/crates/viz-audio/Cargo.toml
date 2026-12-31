@@ -7,3 +7,4 @@ edition.workspace = true
 viz-contract = { path = "../viz-contract" }
 rustfft.workspace = true
 symphonia.workspace = true
+cpal.workspace = true

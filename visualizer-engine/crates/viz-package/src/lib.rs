@@ -1,5 +1,9 @@
 //! Safe `.viz` ZIP container loader, SHA-256 verification, and GLB 2.0 binary inspector.
 
+pub mod scene3d;
+
+pub use scene3d::{decode_glb_scene, AnimPath, DecodedScene, LightKind};
+
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;

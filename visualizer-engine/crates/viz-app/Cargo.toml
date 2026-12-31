@@ -16,6 +16,7 @@ viz-render = { path = "../viz-render" }
 viz-capture = { path = "../viz-capture" }
 clap.workspace = true
 serde_json.workspace = true
+macroquad.workspace = true
 
 [dev-dependencies]
 zip.workspace = true

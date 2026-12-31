@@ -7,3 +7,4 @@ edition.workspace = true
 viz-contract = { path = "../viz-contract" }
 viz-package = { path = "../viz-package" }
 viz-runtime = { path = "../viz-runtime" }
+uuid.workspace = true

@@ -10,6 +10,7 @@ mod settings;
 mod shaders;
 mod themes;
 mod ui;
+mod viz;
 
 use audio::live::LiveAudioCapture;
 use audio::player::{FileAudioPlayer, Playlist};

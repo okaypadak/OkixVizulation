@@ -1,6 +1,7 @@
 use crate::audio::AudioFrame;
 use crate::shaders::{ColorPalette, ShaderEngine};
 use crate::themes::{ThemeCategory, VisualizerTheme};
+use crate::viz::{discover_viz_packages, VizTheme};
 use macroquad::prelude::*;
 
 struct EmptyStageTheme;
@@ -41,37 +42,84 @@ pub struct ThemeMeta {
 }
 
 pub struct ThemeRegistry {
-    theme: EmptyStageTheme,
+    themes: Vec<Box<dyn VisualizerTheme>>,
+    active: usize,
 }
 
 impl ThemeRegistry {
-    pub fn new(_initial_id: Option<&str>) -> Self {
-        Self {
-            theme: EmptyStageTheme,
+    pub fn new(initial_id: Option<&str>) -> Self {
+        let mut themes: Vec<Box<dyn VisualizerTheme>> = Vec::new();
+        for path in discover_viz_packages() {
+            if let Ok(vt) = VizTheme::load_from_path(&path) {
+                themes.push(Box::new(vt));
+            }
         }
+        if themes.is_empty() {
+            themes.push(Box::new(EmptyStageTheme));
+        }
+
+        let active = initial_id
+            .and_then(|id| themes.iter().position(|t| t.id() == id))
+            .unwrap_or(0);
+
+        Self { themes, active }
     }
 
     pub fn active_index(&self) -> usize {
-        0
+        self.active
     }
 
     pub fn active_meta(&self) -> ThemeMeta {
+        let t = &self.themes[self.active];
         ThemeMeta {
-            index: 0,
-            id: self.theme.id(),
-            name: self.theme.name(),
-            category: self.theme.category(),
+            index: self.active,
+            id: t.id(),
+            name: t.name(),
+            category: t.category(),
         }
     }
 
-    pub fn list_category(&self, _category: ThemeCategory) -> Vec<ThemeMeta> {
-        vec![self.active_meta()]
+    pub fn list_category(&self, category: ThemeCategory) -> Vec<ThemeMeta> {
+        self.themes
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.category() == category)
+            .map(|(index, t)| ThemeMeta {
+                index,
+                id: t.id(),
+                name: t.name(),
+                category: t.category(),
+            })
+            .collect()
     }
 
-    pub fn select(&mut self, _index: usize) {}
-    pub fn next(&mut self) {}
-    pub fn prev(&mut self) {}
-    pub fn select_random(&mut self, _seed: u64) {}
+    pub fn select(&mut self, index: usize) {
+        if index < self.themes.len() {
+            self.active = index;
+        }
+    }
+
+    pub fn next(&mut self) {
+        if !self.themes.is_empty() {
+            self.active = (self.active + 1) % self.themes.len();
+        }
+    }
+
+    pub fn prev(&mut self) {
+        if !self.themes.is_empty() {
+            self.active = (self.active + self.themes.len() - 1) % self.themes.len();
+        }
+    }
+
+    pub fn select_random(&mut self, seed: u64) {
+        if self.themes.len() > 1 {
+            let mut next = (seed as usize) % self.themes.len();
+            if next == self.active {
+                next = (next + 1) % self.themes.len();
+            }
+            self.active = next;
+        }
+    }
 
     pub fn render_active(
         &mut self,
@@ -82,7 +130,8 @@ impl ThemeRegistry {
         _w: f32,
         _h: f32,
     ) {
-        clear_background(self.theme.clear_color(frame));
-        self.theme.render_custom(frame, shader_engine);
+        let theme = &mut self.themes[self.active];
+        clear_background(theme.clear_color(frame));
+        theme.render_custom(frame, shader_engine);
     }
 }

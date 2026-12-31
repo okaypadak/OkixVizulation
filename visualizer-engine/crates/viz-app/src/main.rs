@@ -1,9 +1,11 @@
+mod player_window;
+
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
-use viz_audio::{decode_audio_file, gen_sine, sample_features_at, DspAnalyzer, FeatureFrame, ANALYSIS_SAMPLE_RATE, FFT_SIZE};
+use viz_audio::{decode_audio_file, gen_sine, list_capture_devices, sample_features_at, DspAnalyzer, FeatureFrame, ANALYSIS_SAMPLE_RATE, FFT_SIZE};
 use viz_capture::{probe_encoders, FfmpegPipe};
 use viz_contract::{SUPPORTED_CAPABILITIES, SUPPORTED_FORMAT_MAJOR_MINOR};
 use viz_package::{load_and_validate_package, LoadOutcome};
@@ -36,7 +38,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Play/preview a .viz package driven by an audio file or silent preview
+    /// List available audio capture devices
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Play/preview a .viz package driven by an audio file, live capture, or silent preview
     Play {
         package: PathBuf,
         #[arg(long, conflicts_with = "capture_device")]
@@ -49,6 +56,8 @@ enum Commands {
         height: u32,
         #[arg(long)]
         duration: Option<f64>,
+        #[arg(long)]
+        headless: bool,
     },
     /// Render offline video with audio mux via FFmpeg (atomic output write)
     Render {
@@ -181,6 +190,17 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         },
+        Commands::Devices { json: as_json } => {
+            let devs = list_capture_devices();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "captureDevices": devs })).unwrap());
+            } else {
+                for d in devs {
+                    println!("  - {d}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Commands::Play {
             package,
             audio,
@@ -188,9 +208,25 @@ fn main() -> ExitCode {
             width,
             height,
             duration,
+            headless,
         } => {
+            if !headless {
+                return match player_window::run_live_window(player_window::LiveWindowArgs {
+                    package,
+                    audio,
+                    capture_device,
+                    width,
+                    height,
+                }) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        ExitCode::from(5)
+                    }
+                };
+            }
             if capture_device.is_some() {
-                eprintln!("AUDIO_DEVICE_LOST: live capture backend is enabled on Linux/PipeWire builds (M3+); use --audio <file> for file playback.");
+                eprintln!("AUDIO_DEVICE_LOST: live capture requires interactive mode (omit --headless).");
                 return ExitCode::from(5);
             }
             let mut session = RuntimeSession::new();

@@ -9,6 +9,12 @@ cpal = "0.15"
 rustfft = "6"
 symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "ogg", "pcm", "aac", "isomp4"] }
 rfd = "0.15"
+serde_json = "1"
+uuid = "1"
+viz-contract = { path = "visualizer-engine/crates/viz-contract" }
+viz-package = { path = "visualizer-engine/crates/viz-package" }
+viz-audio = { path = "visualizer-engine/crates/viz-audio" }
+viz-runtime = { path = "visualizer-engine/crates/viz-runtime" }
 
 [profile.release]
 opt-level = 3

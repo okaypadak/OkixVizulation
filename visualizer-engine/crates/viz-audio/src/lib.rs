@@ -1,9 +1,11 @@
 //! VPF Audio Standard v1 DSP reference analyzer (48 kHz, FFT 2048, Hann window, hop 512).
 
 pub mod decode;
+pub mod live;
 pub mod wav;
 
 pub use decode::decode_audio_file;
+pub use live::{list_capture_devices, LiveCapture, LivePlayer};
 pub use wav::{decode_wav_bytes, decode_wav_file, sample_features_at, write_wav_mono_i16, DecodedAudio};
 
 use rustfft::{num_complex::Complex, FftPlanner};

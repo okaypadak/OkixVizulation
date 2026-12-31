@@ -22,4 +22,6 @@ sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rustfft = "6"
 symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "ogg", "pcm", "aac", "isomp4"] }
+cpal = "0.15"
+macroquad = "0.4"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
