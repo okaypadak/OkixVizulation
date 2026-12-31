@@ -96,6 +96,37 @@ enum Commands {
     },
 }
 
+fn find_default_package() -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("dist"));
+        dirs.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(5) {
+            dirs.push(anc.join("dist"));
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("viz"))
+            })
+            .collect();
+        found.sort();
+        if let Some(first) = found.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -222,18 +253,23 @@ fn main() -> ExitCode {
             let package = match package {
                 Some(path) => path,
                 None => {
-                    #[cfg(windows)]
-                    if !headless {
-                        return match player_window::pick_package() {
-                            Some(package) => match player_window::run_live_window(player_window::LiveWindowArgs { package, audio, capture_device, width, height, duration }) {
-                                Ok(()) => ExitCode::SUCCESS,
-                                Err(error) => { eprintln!("{error}"); ExitCode::from(5) }
-                            },
-                            None => ExitCode::SUCCESS,
-                        };
+                    let discovered = find_default_package();
+                    if let Some(found) = discovered {
+                        found
+                    } else {
+                        #[cfg(windows)]
+                        if !headless {
+                            return match player_window::pick_package() {
+                                Some(package) => match player_window::run_live_window(player_window::LiveWindowArgs { package, audio, capture_device, width, height, duration }) {
+                                    Ok(()) => ExitCode::SUCCESS,
+                                    Err(error) => { eprintln!("{error}"); ExitCode::from(5) }
+                                },
+                                None => ExitCode::SUCCESS,
+                            };
+                        }
+                        eprintln!("Specify a .viz package.");
+                        return ExitCode::from(2);
                     }
-                    eprintln!("Specify a .viz package.");
-                    return ExitCode::from(2);
                 }
             };
             if !headless {

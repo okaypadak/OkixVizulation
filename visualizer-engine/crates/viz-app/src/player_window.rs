@@ -91,6 +91,130 @@ impl Export {
     }
 }
 
+#[cfg(windows)]
+struct FullscreenState {
+    hwnd: *mut std::ffi::c_void,
+    prev_style: isize,
+    prev_rect: [i32; 4],
+}
+
+#[cfg(windows)]
+mod win_fullscreen {
+    use super::FullscreenState;
+    use std::ffi::c_void;
+
+    const GWL_STYLE: i32 = -16;
+    const WS_POPUP: isize = 0x8000_0000_u32 as isize;
+    const WS_VISIBLE: isize = 0x1000_0000;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    #[link(name = "opengl32")]
+    extern "system" {
+        fn wglGetCurrentDC() -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn WindowFromDC(hdc: *mut c_void) -> *mut c_void;
+        fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    pub fn enter() -> Option<FullscreenState> {
+        unsafe {
+            let hdc = wglGetCurrentDC();
+            if hdc.is_null() {
+                return None;
+            }
+            let hwnd = WindowFromDC(hdc);
+            if hwnd.is_null() {
+                return None;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut info = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let mut prev = Rect::default();
+            if GetWindowRect(hwnd, &mut prev) == 0 {
+                return None;
+            }
+            let prev_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let r = info.rc_monitor;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+            Some(FullscreenState {
+                hwnd,
+                prev_style,
+                prev_rect: [prev.left, prev.top, prev.right - prev.left, prev.bottom - prev.top],
+            })
+        }
+    }
+
+    pub fn exit(state: FullscreenState) {
+        unsafe {
+            SetWindowLongPtrW(state.hwnd, GWL_STYLE, state.prev_style);
+            SetWindowPos(
+                state.hwnd,
+                std::ptr::null_mut(),
+                state.prev_rect[0],
+                state.prev_rect[1],
+                state.prev_rect[2],
+                state.prev_rect[3],
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
 fn title(session: &RuntimeSession) -> String {
     let manifest = &session.active_package.as_ref().unwrap().manifest;
     format!("{} v{}", manifest.title, manifest.revision)
@@ -173,6 +297,8 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             .map(|p| p.manifest.controls.sensitivity)
             .unwrap_or(1.0);
         let mut fullscreen = false;
+        #[cfg(windows)]
+        let mut fs_state: Option<FullscreenState> = None;
         let mut dsp = live_capture
             .as_ref()
             .map(|c| DspAnalyzer::new(c.sample_rate));
@@ -181,8 +307,20 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
         let mut last_audio_time = None;
 
         loop {
-            if is_key_pressed(KeyCode::Escape)
-                || is_quit_requested()
+            if is_key_pressed(KeyCode::Escape) {
+                if fullscreen {
+                    fullscreen = false;
+                    #[cfg(windows)]
+                    if let Some(state) = fs_state.take() {
+                        win_fullscreen::exit(state);
+                    }
+                    #[cfg(not(windows))]
+                    set_fullscreen(false);
+                } else {
+                    break;
+                }
+            }
+            if is_quit_requested()
                 || args
                     .duration
                     .is_some_and(|seconds| opened.elapsed().as_secs_f64() >= seconds)
@@ -365,6 +503,15 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             }
             if toggle_fullscreen {
                 fullscreen = !fullscreen;
+                #[cfg(windows)]
+                {
+                    if fullscreen {
+                        fs_state = win_fullscreen::enter();
+                    } else if let Some(state) = fs_state.take() {
+                        win_fullscreen::exit(state);
+                    }
+                }
+                #[cfg(not(windows))]
                 set_fullscreen(fullscreen);
             }
             if toggle_quality {
@@ -433,7 +580,7 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 .preferred_aspect;
             let aspect = ax as f32 / ay as f32;
             #[cfg(windows)]
-            let (viewport_top, viewport_h) = if sw >= 420.0 && sh >= 240.0 {
+            let (viewport_top, viewport_h) = if !fullscreen && sw >= 420.0 && sh >= 240.0 {
                 let top = if sw >= 980.0 { 82.0 } else { 120.0 };
                 (top, (sh - top - 104.0).max(1.0))
             } else {
@@ -488,7 +635,11 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 }
             }
 
-            clear_background(Color::new(0.030, 0.038, 0.065, 1.0));
+            clear_background(if fullscreen {
+                BLACK
+            } else {
+                Color::new(0.030, 0.038, 0.065, 1.0)
+            });
             draw_texture_ex(
                 texture.as_ref().unwrap(),
                 (sw - display_w) * 0.5,
@@ -501,7 +652,9 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             );
 
             #[cfg(windows)]
-            {
+            if fullscreen {
+                pending = Action::None;
+            } else {
                 let source = if let Some(stream) = &live_capture {
                     stream.device_name.clone()
                 } else if let Some(path) = &audio_path {
@@ -537,16 +690,18 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 });
             }
             #[cfg(not(windows))]
-            draw_text(
-                &format!(
-                    "{pkg_title} | {} FPS | {render_w}x{render_h} | {status}",
-                    get_fps()
-                ),
-                12.0,
-                25.0,
-                17.0,
-                WHITE,
-            );
+            if !fullscreen {
+                draw_text(
+                    &format!(
+                        "{pkg_title} | {} FPS | {render_w}x{render_h} | {status}",
+                        get_fps()
+                    ),
+                    12.0,
+                    25.0,
+                    17.0,
+                    WHITE,
+                );
+            }
             next_frame().await;
         }
         #[cfg(windows)]
