@@ -126,15 +126,19 @@ mod win_wgl {
                 let prev_hglrc = wglGetCurrentContext();
                 let class = b"STATIC\0".as_ptr() as *const c_char;
                 let title = b"viz-gl\0".as_ptr() as *const c_char;
+                const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+                const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+                const WS_POPUP: u32 = 0x8000_0000;
+                const WS_DISABLED: u32 = 0x0800_0000;
                 let hwnd = CreateWindowExA(
-                    0,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class,
                     title,
-                    0,
-                    0,
-                    0,
-                    16,
-                    16,
+                    WS_POPUP | WS_DISABLED,
+                    -32000,
+                    -32000,
+                    1,
+                    1,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -1032,6 +1036,7 @@ impl GlRenderer {
         node_em_mults: &HashMap<usize, f32>,
         node_light_mults: &HashMap<usize, f32>,
         emitters: &[RingEmitter3D],
+        audio_pulse: [f32; 4],
         width: u32,
         height: u32,
         out: &mut [u8],
@@ -1042,8 +1047,11 @@ impl GlRenderer {
         self.ensure_targets(w, h);
         let t = self.targets.as_mut().unwrap();
 
+        let [pulse_bass, pulse_kick, pulse_rms, pulse_high] = audio_pulse;
+        let fov_zoom = 1.0 - (pulse_bass * 0.055 + pulse_kick * 0.075).clamp(0.0, 0.16);
+        let dynamic_fov = (yfov * fov_zoom).clamp(0.25, 2.2);
         let aspect = width as f32 / height.max(1) as f32;
-        let proj = mat4_perspective(yfov, aspect, znear.max(0.01), zfar.max(znear + 1.0));
+        let proj = mat4_perspective(dynamic_fov, aspect, znear.max(0.01), zfar.max(znear + 1.0));
         let view_proj = flatten_m4(mat4_mul(proj, view));
 
         let mut light_pdk = [0.0_f32; MAX_LIGHTS * 4];
@@ -1147,7 +1155,13 @@ impl GlRenderer {
 
                 gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &model);
                 gl.uniform_4_f32(u_base.as_ref(), mat.base_color[0], mat.base_color[1], mat.base_color[2], mat.base_color[3]);
-                gl.uniform_3_f32(u_em.as_ref(), mat.emissive[0] * em_mult, mat.emissive[1] * em_mult, mat.emissive[2] * em_mult);
+                let em_scale = 0.68 + pulse_rms * 0.65 + pulse_kick * 0.75 + pulse_bass * 0.40;
+                gl.uniform_3_f32(
+                    u_em.as_ref(),
+                    mat.emissive[0] * em_mult * em_scale,
+                    mat.emissive[1] * em_mult * em_scale,
+                    mat.emissive[2] * em_mult * em_scale,
+                );
                 gl.uniform_1_f32(u_met.as_ref(), mat.metallic);
                 gl.uniform_1_f32(u_rough.as_ref(), mat.roughness);
                 gl.uniform_1_f32(u_ao.as_ref(), mat.occlusion_strength);
@@ -1211,7 +1225,7 @@ impl GlRenderer {
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.hdr_tex));
                 if let Some(loc) = gl.get_uniform_location(self.bright_prog, "uThreshold") {
-                    gl.uniform_1_f32(Some(&loc), 1.15);
+                    gl.uniform_1_f32(Some(&loc), (1.15 - pulse_kick * 0.35).max(0.55));
                 }
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
@@ -1256,10 +1270,12 @@ impl GlRenderer {
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(t.bq_a_tex));
             if let Some(loc) = gl.get_uniform_location(self.composite_prog, "uExposure") {
-                gl.uniform_1_f32(Some(&loc), exposure_mult);
+                let dyn_exp = exposure_mult * (0.95 + pulse_rms * 0.25 + pulse_kick * 0.30);
+                gl.uniform_1_f32(Some(&loc), dyn_exp);
             }
             if let Some(loc) = gl.get_uniform_location(self.composite_prog, "uBloomIntensity") {
-                gl.uniform_1_f32(Some(&loc), bloom_intensity.max(0.0) * 0.28);
+                let dyn_bloom = bloom_intensity.max(0.0) * (0.25 + pulse_bass * 1.1 + pulse_kick * 1.6 + pulse_high * 0.6);
+                gl.uniform_1_f32(Some(&loc), dyn_bloom);
             }
             if let Some(loc) = gl.get_uniform_location(self.composite_prog, "uBloomEnabled") {
                 gl.uniform_1_i32(Some(&loc), if bloom_enabled { 1 } else { 0 });

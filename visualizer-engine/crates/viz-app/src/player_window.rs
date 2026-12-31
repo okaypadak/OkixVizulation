@@ -305,6 +305,7 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
         let mut cap_pcm = vec![0.0_f32; FFT_SIZE];
         let mut total_t = 0.0_f64;
         let mut last_audio_time = None;
+        let mut pulse_env = [0.0_f32; 4];
 
         loop {
             if is_key_pressed(KeyCode::Escape) {
@@ -568,6 +569,44 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     ..Default::default()
                 }
             };
+            let has_audio = live_player.is_some() || live_capture.is_some();
+            let shape = |v: f32, floor: f32, span: f32, gamma: f32| {
+                if !has_audio {
+                    return 0.0;
+                }
+                let norm = ((v - floor).max(0.0) / span).clamp(0.0, 1.0);
+                (norm.powf(gamma) * sensitivity).clamp(0.0, 1.0)
+            };
+            let mut shaped_feat = feat;
+            if has_audio {
+                // Calibrated per-band response so sub/bass punch hard and mids/highs stay vivid
+                shaped_feat.bands[0] = shape(feat.bands[0], 0.06, 0.58, 0.85);
+                shaped_feat.bands[1] = shape(feat.bands[1], 0.06, 0.58, 0.82);
+                shaped_feat.bands[2] = shape(feat.bands[2], 0.06, 0.55, 0.80);
+                shaped_feat.bands[3] = shape(feat.bands[3], 0.05, 0.52, 0.78);
+                shaped_feat.bands[4] = shape(feat.bands[4], 0.05, 0.48, 0.76);
+                shaped_feat.bands[5] = shape(feat.bands[5], 0.04, 0.42, 0.74);
+                shaped_feat.rms = shape(feat.rms, 0.05, 0.55, 0.82);
+                shaped_feat.kick = (feat.kick * sensitivity * 1.85).clamp(0.0, 1.0);
+                shaped_feat.onset = (feat.onset * sensitivity * 1.65).clamp(0.0, 1.0);
+            }
+            let target_pulse = if has_audio {
+                [
+                    (shaped_feat.bands[0] * 0.55 + shaped_feat.bands[1] * 0.45) * sensitivity,
+                    (shaped_feat.kick * 0.75 + shaped_feat.onset * 0.25) * sensitivity,
+                    shaped_feat.rms * sensitivity,
+                    (shaped_feat.bands[4] * 0.5 + shaped_feat.bands[5] * 0.5) * sensitivity,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            let attack = (dt * 38.0).clamp(0.0, 1.0);
+            let release = (dt * 9.0).clamp(0.0, 1.0);
+            for i in 0..4 {
+                let goal = target_pulse[i].clamp(0.0, 1.8);
+                let rate = if goal >= pulse_env[i] { attack } else { release };
+                pulse_env[i] += (goal - pulse_env[i]) * rate;
+            }
 
             let sw = screen_width().max(1.0);
             let sh = screen_height().max(1.0);
@@ -608,8 +647,9 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 next.set_filter(FilterMode::Linear);
                 texture = Some(next);
             }
-            if let Some(desired) = session.tick(&feat, if paused { 0.0 } else { dt }) {
+            if let Some(desired) = session.tick(&shaped_feat, if paused { 0.0 } else { dt }) {
                 let started = std::time::Instant::now();
+                backend.set_audio_pulse(pulse_env);
                 backend.apply_frame(&desired);
                 match backend.render_rgba(&mut rgba) {
                     Ok(()) => texture
