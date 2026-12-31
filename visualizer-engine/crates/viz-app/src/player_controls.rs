@@ -82,6 +82,9 @@ pub struct View<'a> {
     pub audio_clock: Option<(f64, f64)>,
 }
 
+#[cfg(target_os = "linux")]
+const PANEL: Color = Color::new(0.047, 0.060, 0.096, 0.72);
+#[cfg(not(target_os = "linux"))]
 const PANEL: Color = Color::new(0.047, 0.060, 0.096, 1.0);
 const BORDER: Color = Color::new(0.14, 0.17, 0.23, 1.0);
 const TEXT: Color = Color::new(0.86, 0.89, 0.95, 1.0);

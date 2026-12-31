@@ -911,21 +911,50 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 .render
                 .preferred_aspect;
             let aspect = ax as f32 / ay as f32;
+            #[cfg(target_os = "linux")]
+            let (viewport_top, viewport_h) = (0.0, sh);
+            #[cfg(not(target_os = "linux"))]
             let (viewport_top, viewport_h) = if !fullscreen && sw >= 420.0 && sh >= 240.0 {
                 let top = if sw >= 980.0 { 82.0 } else { 120.0 };
                 (top, (sh - top - 104.0).max(1.0))
             } else {
                 (0.0, sh)
             };
-            let display_w = sw.min(viewport_h * aspect);
-            let display_h = display_w / aspect;
+            #[cfg(target_os = "linux")]
+            let (render_w, render_h) = {
+                let vp_aspect = (sw / viewport_h.max(1.0)).clamp(0.5, 4.0);
+                let target_w = sw.min(1080.0 * vp_aspect).ceil() as u32;
+                let rw = preview_modes[preview_mode]
+                    .map(|h| (h as f32 * vp_aspect).round() as u32)
+                    .unwrap_or(levels[quality])
+                    .min(target_w)
+                    .max(2);
+                let rh = ((rw as f32 / vp_aspect).round() as u32).clamp(2, 1080);
+                (rw, rh)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (render_w, render_h) = {
+                let display_w = sw.min(viewport_h * aspect);
+                let target_width = display_w.min(1080.0 * aspect).ceil() as u32;
+                let rw = preview_modes[preview_mode]
+                    .map(|height| (height as f32 * aspect).round() as u32)
+                    .unwrap_or(levels[quality])
+                    .min(target_width)
+                    .max(2);
+                let rh = ((rw as f32 / aspect).round() as u32).clamp(2, 1080);
+                (rw, rh)
+            };
+            let display_w = if cfg!(target_os = "linux") {
+                sw
+            } else {
+                sw.min(viewport_h * aspect)
+            };
+            let display_h = if cfg!(target_os = "linux") {
+                viewport_h
+            } else {
+                display_w / aspect
+            };
             let target_width = display_w.min(1080.0 * aspect).ceil() as u32;
-            let render_w = preview_modes[preview_mode]
-                .map(|height| (height as f32 * aspect).round() as u32)
-                .unwrap_or(levels[quality])
-                .min(target_width)
-                .max(2);
-            let render_h = ((render_w as f32 / aspect).round() as u32).clamp(2, 1080);
             if render_size != (render_w, render_h) {
                 render_size = (render_w, render_h);
                 backend.resize(RenderConfig {
