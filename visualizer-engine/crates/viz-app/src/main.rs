@@ -1,4 +1,7 @@
+#[cfg(windows)]
+mod player_controls;
 mod player_window;
+mod video;
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -6,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 use viz_audio::{decode_audio_file, gen_sine, list_capture_devices, sample_features_at, DspAnalyzer, FeatureFrame, ANALYSIS_SAMPLE_RATE, FFT_SIZE};
-use viz_capture::{probe_encoders, FfmpegPipe};
+use viz_capture::probe_encoders;
 use viz_contract::{SUPPORTED_CAPABILITIES, SUPPORTED_FORMAT_MAJOR_MINOR};
 use viz_package::{load_and_validate_package, LoadOutcome};
 use viz_render::{HeadlessBackend, RenderConfig, RendererBackend};
@@ -45,7 +48,7 @@ enum Commands {
     },
     /// Play/preview a .viz package driven by an audio file, live capture, or silent preview
     Play {
-        package: PathBuf,
+        package: Option<PathBuf>,
         #[arg(long, conflicts_with = "capture_device")]
         audio: Option<PathBuf>,
         #[arg(long, conflicts_with = "audio")]
@@ -79,7 +82,7 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         encoder: String,
     },
-    /// Run deterministic runtime binding benchmark (headless reference backend)
+    /// Measure CPU rasterization and audio analysis at the requested resolution
     Benchmark {
         package: PathBuf,
         #[arg(long, default_value_t = 5)]
@@ -210,6 +213,29 @@ fn main() -> ExitCode {
             duration,
             headless,
         } => {
+            if [width, height].iter().any(|n| !(64..=4096).contains(n))
+                || duration.is_some_and(|t| !t.is_finite() || t <= 0.0)
+            {
+                eprintln!("Play requires dimensions in 64-4096 and a positive duration.");
+                return ExitCode::from(2);
+            }
+            let package = match package {
+                Some(path) => path,
+                None => {
+                    #[cfg(windows)]
+                    if !headless {
+                        return match player_window::pick_package() {
+                            Some(package) => match player_window::run_live_window(player_window::LiveWindowArgs { package, audio, capture_device, width, height, duration }) {
+                                Ok(()) => ExitCode::SUCCESS,
+                                Err(error) => { eprintln!("{error}"); ExitCode::from(5) }
+                            },
+                            None => ExitCode::SUCCESS,
+                        };
+                    }
+                    eprintln!("Specify a .viz package.");
+                    return ExitCode::from(2);
+                }
+            };
             if !headless {
                 return match player_window::run_live_window(player_window::LiveWindowArgs {
                     package,
@@ -217,6 +243,7 @@ fn main() -> ExitCode {
                     capture_device,
                     width,
                     height,
+                    duration,
                 }) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(msg) => {
@@ -305,87 +332,19 @@ fn main() -> ExitCode {
             overwrite,
             encoder,
         } => {
-            if fps == 0 || width < 64 || height < 64 || width % 2 != 0 || height % 2 != 0 {
-                eprintln!("Invalid render parameters: fps>0 and even width/height >= 64 required.");
-                return ExitCode::from(2);
-            }
-            let mut session = RuntimeSession::new();
-            if let Err(report) = session.load_package(&package) {
-                for e in &report.errors {
-                    eprintln!("ERROR [{}] {}: {}", e.code, e.path, e.message);
+            let mut last_progress = None;
+            match video::render(video::VideoJob {
+                package, audio, output, fps, size: RenderConfig { width, height },
+                duration, overwrite, encoder,
+            }, |done, total| {
+                if last_progress != Some(done) && (done == total || done % u64::from(fps.max(1)) == 0) {
+                    eprintln!("Rendering {done}/{total}");
+                    last_progress = Some(done);
                 }
-                return ExitCode::from(report.exit_code() as u8);
-            }
-            let decoded = match decode_audio_file(&audio) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(5);
-                }
-            };
-            let features = decoded.extract_features();
-            let render_dur = duration.unwrap_or_else(|| decoded.duration_seconds()).max(1.0 / fps as f64);
-            let total_frames = (render_dur * fps as f64).ceil() as u64;
-
-            let mut backend = HeadlessBackend::default();
-            backend.resize(RenderConfig { width, height });
-            if let Some(pkg) = session.active_package.as_ref() {
-                if let Err(e) = backend.load_scene(pkg) {
-                    eprintln!("RENDER_FAILED: {e}");
-                    return ExitCode::from(5);
-                }
-            }
-            session.play();
-
-            let mut pipe = match FfmpegPipe::start(&output, &audio, width, height, fps, &encoder, overwrite) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(6);
-                }
-            };
-
-            let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-            let dt = 1.0_f32 / fps as f32;
-            let t0 = Instant::now();
-            for n in 0..total_frames {
-                let t = n as f64 / fps as f64;
-                let feat = sample_features_at(&features, t);
-                if let Some(desired) = session.tick(&feat, dt) {
-                    backend.apply_frame(&desired);
-                    if let Err(e) = backend.render_rgba(&mut rgba) {
-                        eprintln!("{e}");
-                        return ExitCode::from(5);
-                    }
-                    if let Err(e) = pipe.write_frame(&rgba) {
-                        eprintln!("{e}");
-                        return ExitCode::from(6);
-                    }
-                }
-            }
-            let codec = pipe.video_codec.clone();
-            match pipe.finish() {
-                Ok(final_path) => {
-                    let elapsed = t0.elapsed().as_secs_f64();
-                    println!(
-                        "{}",
-                        json!({
-                            "status": "rendered",
-                            "output": final_path.display().to_string(),
-                            "frames": total_frames,
-                            "fps": fps,
-                            "resolution": format!("{width}x{height}"),
-                            "durationSeconds": render_dur,
-                            "videoCodec": codec,
-                            "elapsedSeconds": elapsed
-                        })
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::from(6)
-                }
+                true
+            }) {
+                Ok(result) => { println!("{result}"); ExitCode::SUCCESS }
+                Err((code, error)) => { eprintln!("{error}"); ExitCode::from(code) }
             }
         }
         Commands::Benchmark {
@@ -395,6 +354,12 @@ fn main() -> ExitCode {
             height,
             json: as_json,
         } => {
+            if !(64..=4096).contains(&width) || !(64..=4096).contains(&height)
+                || !(1..=3600).contains(&duration)
+            {
+                eprintln!("Benchmark requires dimensions 64-4096 and duration 1-3600.");
+                return ExitCode::from(2);
+            }
             let mut session = RuntimeSession::new();
             if let Err(report) = session.load_package(&package) {
                 let code = report.exit_code() as u8;
@@ -421,17 +386,25 @@ fn main() -> ExitCode {
             let test_pcm = gen_sine(100.0, ANALYSIS_SAMPLE_RATE, FFT_SIZE, 0.5);
             let total_frames = duration.saturating_mul(60).max(1);
             let dt = 1.0_f32 / 60.0;
-            let mut frame_ms: Vec<f64> = Vec::with_capacity(total_frames as usize);
+            let mut frame_ms = Vec::with_capacity(total_frames as usize);
+            let mut rgba = vec![0; width as usize * height as usize * 4];
+            let warmup = 60;
 
-            for i in 0..total_frames {
+            for i in 0..warmup + total_frames {
                 let t0 = Instant::now();
                 let feat = dsp.analyze_window(&test_pcm, i * 512);
                 if let Some(desired) = session.tick(&feat, dt) {
                     backend.apply_frame(&desired);
-                    let _ = backend.render_frame();
+                    if let Err(error) = backend.render_rgba(&mut rgba) {
+                        eprintln!("{error}");
+                        return ExitCode::from(5);
+                    }
                 }
-                frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if i >= warmup {
+                    frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
             }
+            let late = frame_ms.iter().filter(|&&ms| ms > 1000.0 / 60.0).count();
             frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let p50 = frame_ms[frame_ms.len() / 2];
             let p95 = frame_ms[(frame_ms.len() * 95) / 100];
@@ -445,7 +418,9 @@ fn main() -> ExitCode {
                     "p50Ms": p50,
                     "p95Ms": p95,
                     "p99Ms": p99,
-                    "note": "CPU/DSP/runtime binding benchmark only; GPU 1080p60 RTX gate runs separately"
+                    "framesOverBudget": late,
+                    "budgetMs": 1000.0 / 60.0,
+                    "note": "Offscreen CPU rasterization and DSP, excluding window presentation"
                 });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {

@@ -1,12 +1,57 @@
 //! FFmpeg discovery, shell-free rawvideo + audio mux subprocess, atomic output rename, and ffprobe check.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn media_command(name: &str) -> Command {
+    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let configured = std::env::var_os("VISUALIZER_FFMPEG_DIR")
+        .map(|dir| PathBuf::from(dir).join(&executable));
+    let adjacent = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&executable)))
+        .filter(|path| path.is_file());
+    let mut command = Command::new(configured.or(adjacent).unwrap_or_else(|| executable.into()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+#[cfg(windows)]
+fn publish_new_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let mut chars: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if chars.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        chars.push(0);
+        Ok(chars)
+    };
+    let source = wide(source)?;
+    let destination = wide(destination)?;
+    // Both UTF-16 buffers are NUL-terminated and valid for the duration of this call.
+    if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, destination)?;
+    let _ = std::fs::remove_file(source);
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct EncoderInfo {
@@ -17,7 +62,7 @@ pub struct EncoderInfo {
 }
 
 pub fn probe_encoders() -> EncoderInfo {
-    let ffmpeg_ok = Command::new("ffmpeg")
+    let ffmpeg_ok = media_command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -25,7 +70,7 @@ pub fn probe_encoders() -> EncoderInfo {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    let ffprobe_ok = Command::new("ffprobe")
+    let ffprobe_ok = media_command("ffprobe")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -34,7 +79,7 @@ pub fn probe_encoders() -> EncoderInfo {
         .unwrap_or(false);
 
     let nvenc_ok = if ffmpeg_ok {
-        Command::new("ffmpeg")
+        media_command("ffmpeg")
             .args(["-hide_banner", "-encoders"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -60,8 +105,10 @@ pub fn probe_encoders() -> EncoderInfo {
 pub struct FfmpegPipe {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    diagnostics: Option<std::thread::JoinHandle<String>>,
     tmp_path: PathBuf,
     final_path: PathBuf,
+    overwrite: bool,
     pub video_codec: String,
     finished: bool,
 }
@@ -90,7 +137,7 @@ impl FfmpegPipe {
         }
         let info = probe_encoders();
         if !info.ffmpeg_available {
-            return Err("ENCODER_FAILED: ffmpeg executable not found on PATH.".into());
+            return Err("ENCODER_FAILED: install FFmpeg on PATH, place it beside the app, or set VISUALIZER_FFMPEG_DIR.".into());
         }
 
         let video_codec = match encoder_pref {
@@ -124,9 +171,9 @@ impl FfmpegPipe {
         );
         let tmp_path = output_path.with_file_name(tmp_name);
 
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = media_command("ffmpeg");
         cmd.args([
-            "-y",
+            "-n",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -163,6 +210,8 @@ impl FfmpegPipe {
             "bt709",
             "-c:a",
             "aac",
+            "-af",
+            "apad",
             "-shortest",
             "-movflags",
             "+faststart",
@@ -176,12 +225,28 @@ impl FfmpegPipe {
             .spawn()
             .map_err(|e| format!("ENCODER_FAILED: failed to spawn ffmpeg: {e}"))?;
         let stdin = child.stdin.take();
+        let diagnostics = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut saved = Vec::new();
+                let mut buffer = [0; 4096];
+                while let Ok(n) = stderr.read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    let remaining = 32_768usize.saturating_sub(saved.len());
+                    saved.extend_from_slice(&buffer[..n.min(remaining)]);
+                }
+                String::from_utf8_lossy(&saved).into_owned()
+            })
+        });
 
         Ok(Self {
             child: Some(child),
             stdin,
+            diagnostics,
             tmp_path,
             final_path: output_path.to_path_buf(),
+            overwrite,
             video_codec,
             finished: false,
         })
@@ -197,26 +262,38 @@ impl FfmpegPipe {
             .map_err(|e| format!("ENCODER_FAILED: write frame failed: {e}"))
     }
 
-    pub fn finish(mut self) -> Result<PathBuf, String> {
+    pub fn finish(mut self, mut keep_running: impl FnMut() -> bool) -> Result<Option<PathBuf>, String> {
         self.stdin.take(); // close pipe so ffmpeg flushes
         let child = self
             .child
-            .take()
+            .as_mut()
             .ok_or_else(|| "ENCODER_FAILED: ffmpeg process already closed.".to_string())?;
-        let status = child
-            .wait_with_output()
-            .map_err(|e| format!("ENCODER_FAILED: wait failed: {e}"))?;
-        if !status.status.success() {
-            let err_text = String::from_utf8_lossy(&status.stderr);
-            let _ = std::fs::remove_file(&self.tmp_path);
-            return Err(format!("ENCODER_FAILED: ffmpeg exited with {}: {err_text}", status.status));
+        let status = loop {
+            if !keep_running() {
+                return Ok(None);
+            }
+            match child.try_wait().map_err(|e| format!("ENCODER_FAILED: wait failed: {e}"))? {
+                Some(status) => break status,
+                None => std::thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        self.child.take();
+        let err_text = self.diagnostics.take().and_then(|reader| reader.join().ok()).unwrap_or_default();
+        if !status.success() {
+            return Err(format!("ENCODER_FAILED: ffmpeg exited with {status}: {err_text}"));
         }
-        std::fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
-            let _ = std::fs::remove_file(&self.tmp_path);
-            format!("ENCODER_FAILED: atomic rename failed: {e}")
-        })?;
+        if !keep_running() {
+            return Ok(None);
+        }
+        if self.overwrite {
+            std::fs::rename(&self.tmp_path, &self.final_path)
+        } else {
+            // Publish without overwriting if another export created the destination first.
+            publish_new_file(&self.tmp_path, &self.final_path)
+        }
+        .map_err(|e| format!("ENCODER_FAILED: could not publish output: {e}"))?;
         self.finished = true;
-        Ok(self.final_path.clone())
+        Ok(Some(self.final_path.clone()))
     }
 }
 
@@ -227,6 +304,9 @@ impl Drop for FfmpegPipe {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            if let Some(reader) = self.diagnostics.take() {
+                let _ = reader.join();
+            }
             if self.tmp_path.exists() {
                 let _ = std::fs::remove_file(&self.tmp_path);
             }
@@ -236,7 +316,7 @@ impl Drop for FfmpegPipe {
 
 /// Inspect an encoded MP4 via ffprobe and return its JSON metadata.
 pub fn probe_media(path: &Path) -> Result<serde_json::Value, String> {
-    let out = Command::new("ffprobe")
+    let out = media_command("ffprobe")
         .args([
             "-v",
             "quiet",

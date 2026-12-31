@@ -11,31 +11,34 @@ pub struct TextureRgba {
 }
 
 impl TextureRgba {
-    /// Sample texture with repeat wrapping and return linear RGB + alpha.
-    #[inline]
-    pub fn sample_srgb_to_linear(&self, u: f32, v: f32) -> [f32; 4] {
+    fn sample_bytes(&self, u: f32, v: f32) -> [u8; 4] {
         if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
-            return [1.0, 1.0, 1.0, 1.0];
+            return [255; 4];
         }
         let wu = u.rem_euclid(1.0);
         let wv = v.rem_euclid(1.0);
         let x = ((wu * self.width as f32) as u32).min(self.width - 1);
         let y = ((wv * self.height as f32) as u32).min(self.height - 1);
         let off = ((y * self.width + x) * 4) as usize;
-        let to_lin = |b: u8| {
+        self.pixels[off..off + 4].try_into().unwrap()
+    }
+
+    pub fn sample_linear(&self, u: f32, v: f32) -> [f32; 4] {
+        self.sample_bytes(u, v).map(|byte| f32::from(byte) / 255.0)
+    }
+
+    pub fn sample_srgb_to_linear(&self, u: f32, v: f32) -> [f32; 4] {
+        static SRGB: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        let lut = SRGB.get_or_init(|| std::array::from_fn(|b| {
             let s = b as f32 / 255.0;
             if s <= 0.04045 {
                 s / 12.92
             } else {
                 ((s + 0.055) / 1.055).powf(2.4)
             }
-        };
-        [
-            to_lin(self.pixels[off]),
-            to_lin(self.pixels[off + 1]),
-            to_lin(self.pixels[off + 2]),
-            self.pixels[off + 3] as f32 / 255.0,
-        ]
+        }));
+        let [r, g, b, a] = self.sample_bytes(u, v);
+        [lut[r as usize], lut[g as usize], lut[b as usize], f32::from(a) / 255.0]
     }
 }
 
@@ -47,17 +50,27 @@ pub struct Material3D {
     pub emissive: [f32; 3],
     pub base_color_texture: Option<usize>,
     pub emissive_texture: Option<usize>,
+    pub metallic_roughness_texture: Option<usize>,
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
 }
 
 impl Default for Material3D {
     fn default() -> Self {
         Self {
-            base_color: [0.8, 0.8, 0.8, 1.0],
-            metallic: 0.0,
-            roughness: 0.5,
+            base_color: [1.0; 4],
+            metallic: 1.0,
+            roughness: 1.0,
             emissive: [0.0, 0.0, 0.0],
             base_color_texture: None,
             emissive_texture: None,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            normal_texture: None,
+            normal_scale: 1.0,
         }
     }
 }
@@ -350,15 +363,15 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
             .and_then(|v| v.as_array())
             .map(|a| {
                 [
-                    a.first().and_then(|v| v.as_f64()).unwrap_or(0.8) as f32,
-                    a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.8) as f32,
-                    a.get(2).and_then(|v| v.as_f64()).unwrap_or(0.8) as f32,
+                    a.first().and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    a.get(1).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    a.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                     a.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 ]
             })
-            .unwrap_or([0.8, 0.8, 0.8, 1.0]);
-        let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+            .unwrap_or([1.0; 4]);
+        let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let em_strength = m
             .get("extensions")
             .and_then(|e| e.get("KHR_materials_emissive_strength"))
@@ -386,6 +399,11 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
             .and_then(|t| t.get("index"))
             .and_then(|v| v.as_u64())
             .map(|u| u as usize);
+        let texture_index = |info: Option<&serde_json::Value>| {
+            info.and_then(|entry| entry.get("index")?.as_u64()).map(|index| index as usize)
+        };
+        let occlusion = m.get("occlusionTexture");
+        let normal = m.get("normalTexture");
         materials.push(Material3D {
             base_color,
             metallic,
@@ -393,6 +411,11 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
             emissive,
             base_color_texture,
             emissive_texture,
+            metallic_roughness_texture: texture_index(pbr.and_then(|p| p.get("metallicRoughnessTexture"))),
+            occlusion_texture: texture_index(occlusion),
+            occlusion_strength: occlusion.and_then(|v| v.get("strength")?.as_f64()).unwrap_or(1.0) as f32,
+            normal_texture: texture_index(normal),
+            normal_scale: normal.and_then(|v| v.get("scale")?.as_f64()).unwrap_or(1.0) as f32,
         });
     }
 

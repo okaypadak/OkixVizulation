@@ -26,3 +26,4 @@ cpal = "0.15"
 macroquad = "0.4"
 image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+glow = "0.16"

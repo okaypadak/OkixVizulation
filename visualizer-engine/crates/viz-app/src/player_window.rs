@@ -1,5 +1,7 @@
 //! Interactive live GPU window player with real-time audio playback/capture and minimal HUD.
 
+#[cfg(windows)]
+use crate::player_controls::{scene_paths, Action, Controls, View};
 use macroquad::prelude::*;
 use std::path::PathBuf;
 use viz_audio::{
@@ -15,35 +17,116 @@ pub struct LiveWindowArgs {
     pub capture_device: Option<String>,
     pub width: u32,
     pub height: u32,
+    pub duration: Option<f64>,
+}
+
+fn load_scene(
+    path: &std::path::Path,
+    backend: &mut HeadlessBackend,
+) -> Result<RuntimeSession, String> {
+    let mut session = RuntimeSession::new();
+    session.load_package(path).map_err(|report| {
+        report.errors.first().map_or_else(
+            || "Invalid VIZ package".to_string(),
+            |error| format!("{}: {}", error.path, error.message),
+        )
+    })?;
+    backend.load_scene(session.active_package.as_ref().unwrap())?;
+    session.play();
+    Ok(session)
+}
+
+fn open_audio(path: &std::path::Path) -> Result<(LivePlayer, Vec<FeatureFrame>), String> {
+    let decoded = decode_audio_file(path)?;
+    let features = decoded.extract_features();
+    let player = LivePlayer::start_playback(decoded.mono_samples, decoded.sample_rate)?;
+    Ok((player, features))
+}
+
+fn capture(device: &str) -> Result<LiveCapture, String> {
+    LiveCapture::start((device != "default").then_some(device))
+}
+
+#[cfg(windows)]
+pub fn pick_package() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Visualizer package", &["viz"])
+        .pick_file()
+}
+
+#[cfg(windows)]
+struct Export {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    worker: std::thread::JoinHandle<Result<serde_json::Value, (u8, String)>>,
+}
+
+#[cfg(windows)]
+impl Export {
+    fn start(job: crate::video::VideoJob) -> Self {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU32, Ordering},
+            Arc,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU32::new(0));
+        let stop = cancelled.clone();
+        let percent = progress.clone();
+        let worker = std::thread::spawn(move || {
+            crate::video::render(job, |done, total| {
+                percent.store((done * 100 / total) as u32, Ordering::Relaxed);
+                !stop.load(Ordering::Relaxed)
+            })
+        });
+        Self {
+            cancelled,
+            progress,
+            worker,
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn title(session: &RuntimeSession) -> String {
+    let manifest = &session.active_package.as_ref().unwrap().manifest;
+    format!("{} v{}", manifest.title, manifest.revision)
 }
 
 pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
-    let mut session = RuntimeSession::new();
-    session.load_package(&args.package).map_err(|r| {
-        r.errors
-            .first()
-            .map(|e| format!("{} ({}): {}", e.code, e.path, e.message))
-            .unwrap_or_else(|| "VIZ_SCHEMA_INVALID".to_string())
-    })?;
-
-    let mut live_player: Option<LivePlayer> = None;
-    let mut features: Vec<FeatureFrame> = Vec::new();
-    let mut live_capture: Option<LiveCapture> = None;
-
-    if let Some(audio_path) = &args.audio {
-        let decoded = decode_audio_file(audio_path)?;
-        features = decoded.extract_features();
-        live_player = Some(LivePlayer::start_playback(decoded.mono_samples, decoded.sample_rate)?);
-    } else if let Some(dev) = &args.capture_device {
-        let filter = if dev == "default" { None } else { Some(dev.as_str()) };
-        live_capture = Some(LiveCapture::start(filter)?);
+    if [args.width, args.height]
+        .iter()
+        .any(|n| !(64..=4096).contains(n))
+    {
+        return Err("Window dimensions must be in 64-4096.".into());
     }
-
-    let pkg_title = session
-        .active_package
-        .as_ref()
-        .map(|p| format!("{} v{}", p.manifest.title, p.manifest.revision))
-        .unwrap_or_else(|| "Visualizer Engine".to_string());
+    let mut backend = HeadlessBackend::default();
+    let mut session = load_scene(&args.package, &mut backend)?;
+    let (mut live_player, mut features) = if let Some(path) = &args.audio {
+        let (player, features) = open_audio(path)?;
+        (Some(player), features)
+    } else {
+        (None, Vec::new())
+    };
+    let mut live_capture = match args.capture_device.as_deref() {
+        Some(device) => Some(capture(device)?),
+        None => {
+            #[cfg(windows)]
+            if args.audio.is_none() {
+                capture("loopback").ok()
+            } else {
+                None
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        }
+    };
+    let pkg_title = title(&session);
 
     let conf = Conf {
         window_title: format!("Visualizer Engine — {pkg_title}"),
@@ -54,23 +137,34 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
     };
 
     macroquad::Window::from_config(conf, async move {
-        let render_w = 640u32;
-        let render_h = ((640.0 * args.height as f32 / args.width.max(1) as f32).round() as u32)
-            .max(180)
-            & !1;
-        let mut backend = HeadlessBackend::default();
-        backend.resize(RenderConfig {
-            width: render_w,
-            height: render_h,
-        });
-        if let Some(pkg) = session.active_package.as_ref() {
-            let _ = backend.load_scene(pkg);
-        }
-        session.play();
-
-        let mut rgba = vec![0u8; (render_w * render_h * 4) as usize];
-        let tex = Texture2D::from_rgba8(render_w as u16, render_h as u16, &rgba);
-        tex.set_filter(FilterMode::Linear);
+        prevent_quit();
+        let opened = std::time::Instant::now();
+        let levels = [480, 640, 960, 1280, 1920];
+        let mut quality: usize = 3;
+        let preview_modes = [None, Some(360), Some(720), Some(1080)];
+        let mut preview_mode = 0;
+        let mut render_size = (0, 0);
+        let mut rgba = Vec::new();
+        let mut texture = None;
+        let mut fast_frames = 0;
+        let mut slow_frames = 0;
+        let mut status = String::new();
+        #[cfg(not(windows))]
+        let pkg_title = pkg_title;
+        #[cfg(windows)]
+        let mut pkg_title = pkg_title;
+        #[cfg(windows)]
+        let mut package_path = args.package.canonicalize().unwrap_or(args.package);
+        #[cfg(windows)]
+        let mut scene_choices = scene_paths(&package_path);
+        #[cfg(windows)]
+        let mut controls = Controls::new().await;
+        #[cfg(windows)]
+        let mut pending = Action::None;
+        #[cfg(windows)]
+        let mut audio_path = args.audio;
+        #[cfg(windows)]
+        let mut export: Option<Export> = None;
 
         let mut paused = false;
         let mut sensitivity = session
@@ -84,12 +178,181 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             .map(|c| DspAnalyzer::new(c.sample_rate));
         let mut cap_pcm = vec![0.0_f32; FFT_SIZE];
         let mut total_t = 0.0_f64;
+        let mut last_audio_time = None;
 
         loop {
-            if is_key_pressed(KeyCode::Escape) {
+            if is_key_pressed(KeyCode::Escape)
+                || is_quit_requested()
+                || args
+                    .duration
+                    .is_some_and(|seconds| opened.elapsed().as_secs_f64() >= seconds)
+            {
                 break;
             }
-            if is_key_pressed(KeyCode::Space) {
+            #[cfg(windows)]
+            let action = std::mem::take(&mut pending);
+            #[cfg(windows)]
+            {
+                if export.as_ref().is_some_and(|job| job.worker.is_finished()) {
+                    status = match export.take().unwrap().worker.join() {
+                        Ok(Ok(result)) => {
+                            format!("Saved {}", result["output"].as_str().unwrap_or("MP4"))
+                        }
+                        Ok(Err((_, error))) => error,
+                        Err(_) => "Export failed".into(),
+                    };
+                }
+                let requested_scene = match &action {
+                    Action::Scene(path) if path != &package_path => Some(path.clone()),
+                    Action::OpenScene => pick_package(),
+                    _ if is_key_pressed(KeyCode::F2) => pick_package(),
+                    _ => None,
+                };
+                if let Some(path) = requested_scene {
+                    let mut next_backend = HeadlessBackend::default();
+                    match load_scene(&path, &mut next_backend) {
+                        Ok(mut next) => {
+                            if paused {
+                                next.pause();
+                            }
+                            pkg_title = title(&next);
+                            sensitivity = next
+                                .active_package
+                                .as_ref()
+                                .unwrap()
+                                .manifest
+                                .controls
+                                .sensitivity;
+                            session = next;
+                            if render_size.0 != 0 {
+                                next_backend.resize(RenderConfig {
+                                    width: render_size.0,
+                                    height: render_size.1,
+                                });
+                            }
+                            backend = next_backend;
+                            package_path = path.canonicalize().unwrap_or(path);
+                            scene_choices = scene_paths(&package_path);
+                            status.clear();
+                        }
+                        Err(error) => status = error,
+                    }
+                }
+                if is_key_pressed(KeyCode::F3) || matches!(action, Action::OpenAudio) {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Audio", &["wav", "mp3", "flac", "ogg", "aac", "m4a"])
+                        .pick_file()
+                    {
+                        match open_audio(&path) {
+                            Ok((player, new_features)) => {
+                                player.set_paused(paused);
+                                live_player = Some(player);
+                                features = new_features;
+                                live_capture = None;
+                                dsp = None;
+                                audio_path = Some(path);
+                                session.seek(0.0);
+                                last_audio_time = Some(0.0);
+                                status.clear();
+                            }
+                            Err(error) => status = error,
+                        }
+                    }
+                }
+                let device = if let Action::Capture(device) = &action {
+                    Some(device.as_str())
+                } else if is_key_pressed(KeyCode::F4) {
+                    Some("loopback")
+                } else if is_key_pressed(KeyCode::F5) {
+                    Some("default")
+                } else {
+                    None
+                };
+                if let Some(device) = device {
+                    match capture(device) {
+                        Ok(stream) => {
+                            status = format!("Capturing {}", stream.device_name);
+                            dsp = Some(DspAnalyzer::new(stream.sample_rate));
+                            live_capture = Some(stream);
+                            live_player = None;
+                            audio_path = None;
+                            session.seek(0.0);
+                        }
+                        Err(error) => status = error,
+                    }
+                }
+                if (is_key_pressed(KeyCode::F6) || matches!(action, Action::Export))
+                    && export.is_none()
+                {
+                    if let Some(audio) = &audio_path {
+                        if let Some(output) = rfd::FileDialog::new()
+                            .add_filter("MP4 video", &["mp4"])
+                            .set_file_name("visualizer.mp4")
+                            .save_file()
+                        {
+                            let output = output.with_extension("mp4");
+                            export = Some(Export::start(crate::video::VideoJob {
+                                package: package_path.clone(),
+                                audio: audio.clone(),
+                                output,
+                                fps: 60,
+                                size: RenderConfig {
+                                    width: 1920,
+                                    height: 1080,
+                                },
+                                duration: None,
+                                overwrite: false,
+                                encoder: "auto".into(),
+                            }));
+                            status.clear();
+                        }
+                    } else {
+                        status = "MP4 aktarmak için önce bir ses dosyası aç.".into();
+                    }
+                }
+                if let Some(job) = &export {
+                    if is_key_pressed(KeyCode::F7) || matches!(action, Action::CancelExport) {
+                        job.cancel();
+                    }
+                    status = format!(
+                        "Export {}% | F7 Cancel",
+                        job.progress.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                }
+            }
+            if live_capture.as_ref().is_some_and(LiveCapture::failed) {
+                live_capture = None;
+                dsp = None;
+                status = "Capture device disconnected. Select it again.".into();
+            }
+            if live_player.as_ref().is_some_and(LivePlayer::failed) {
+                live_player = None;
+                status = "Audio output disconnected. Open the audio file again.".into();
+            }
+            let (toggle_pause, toggle_fullscreen, toggle_quality, sensitivity_change) = (
+                is_key_pressed(KeyCode::Space),
+                is_key_pressed(KeyCode::F11),
+                is_key_pressed(KeyCode::F8),
+                if is_key_pressed(KeyCode::Up) {
+                    0.1
+                } else if is_key_pressed(KeyCode::Down) {
+                    -0.1
+                } else {
+                    0.0
+                },
+            );
+            #[cfg(windows)]
+            let (toggle_pause, toggle_fullscreen, toggle_quality, sensitivity_change) = (
+                toggle_pause || matches!(action, Action::Pause),
+                toggle_fullscreen || matches!(action, Action::Fullscreen),
+                toggle_quality || matches!(action, Action::Quality),
+                if let Action::Sensitivity(delta) = action {
+                    delta
+                } else {
+                    sensitivity_change
+                },
+            );
+            if toggle_pause {
                 paused = !paused;
                 if paused {
                     session.pause();
@@ -100,36 +363,49 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     lp.set_paused(paused);
                 }
             }
-            if is_key_pressed(KeyCode::F11) {
+            if toggle_fullscreen {
                 fullscreen = !fullscreen;
                 set_fullscreen(fullscreen);
             }
-            if is_key_pressed(KeyCode::Up) {
-                sensitivity = (sensitivity + 0.1).min(4.0);
-                if let Some(ev) = &mut session.evaluator {
-                    ev.set_sensitivity(sensitivity);
-                }
+            if toggle_quality {
+                preview_mode = (preview_mode + 1) % preview_modes.len();
+                fast_frames = 0;
+                slow_frames = 0;
             }
-            if is_key_pressed(KeyCode::Down) {
-                sensitivity = (sensitivity - 0.1).max(0.0);
+            if sensitivity_change != 0.0 {
+                sensitivity = (sensitivity + sensitivity_change).clamp(0.0, 4.0);
                 if let Some(ev) = &mut session.evaluator {
                     ev.set_sensitivity(sensitivity);
                 }
             }
             if let Some(lp) = &live_player {
+                #[cfg(windows)]
+                if let Action::Seek(t) = action {
+                    lp.seek(t);
+                    session.seek(t);
+                    last_audio_time = Some(t);
+                }
                 if is_key_pressed(KeyCode::Right) {
                     let t = (lp.time_seconds() + 5.0).min(lp.duration_seconds());
                     lp.seek(t);
                     session.seek(t);
+                    last_audio_time = Some(t);
                 }
                 if is_key_pressed(KeyCode::Left) {
                     let t = (lp.time_seconds() - 5.0).max(0.0);
                     lp.seek(t);
                     session.seek(t);
+                    last_audio_time = Some(t);
                 }
             }
 
-            let dt = get_frame_time().min(0.05);
+            let audio_time = live_player.as_ref().map(LivePlayer::time_seconds);
+            let dt = match (audio_time, last_audio_time) {
+                (Some(now), Some(previous)) => (now - previous).max(0.0) as f32,
+                (Some(now), None) => now as f32,
+                _ => get_frame_time().min(0.1),
+            };
+            last_audio_time = audio_time;
             if !paused {
                 total_t += dt as f64;
             }
@@ -146,45 +422,137 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 }
             };
 
+            let sw = screen_width().max(1.0);
+            let sh = screen_height().max(1.0);
+            let [ax, ay] = session
+                .active_package
+                .as_ref()
+                .unwrap()
+                .manifest
+                .render
+                .preferred_aspect;
+            let aspect = ax as f32 / ay as f32;
+            #[cfg(windows)]
+            let (viewport_top, viewport_h) = if sw >= 420.0 && sh >= 240.0 {
+                let top = if sw >= 980.0 { 82.0 } else { 120.0 };
+                (top, (sh - top - 104.0).max(1.0))
+            } else {
+                (0.0, sh)
+            };
+            #[cfg(not(windows))]
+            let (viewport_top, viewport_h) = (0.0, sh);
+            let display_w = sw.min(viewport_h * aspect);
+            let display_h = display_w / aspect;
+            let target_width = display_w.min(1080.0 * aspect).ceil() as u32;
+            let render_w = preview_modes[preview_mode]
+                .map(|height| (height as f32 * aspect).round() as u32)
+                .unwrap_or(levels[quality])
+                .min(target_width)
+                .max(2);
+            let render_h = ((render_w as f32 / aspect).round() as u32).clamp(2, 1080);
+            if render_size != (render_w, render_h) {
+                render_size = (render_w, render_h);
+                backend.resize(RenderConfig {
+                    width: render_w,
+                    height: render_h,
+                });
+                rgba.resize(render_w as usize * render_h as usize * 4, 0);
+                let next = Texture2D::from_rgba8(render_w as u16, render_h as u16, &rgba);
+                next.set_filter(FilterMode::Linear);
+                texture = Some(next);
+            }
             if let Some(desired) = session.tick(&feat, if paused { 0.0 } else { dt }) {
+                let started = std::time::Instant::now();
                 backend.apply_frame(&desired);
-                if backend.render_rgba(&mut rgba).is_ok() {
-                    tex.update_from_bytes(render_w, render_h, &rgba);
+                match backend.render_rgba(&mut rgba) {
+                    Ok(()) => texture
+                        .as_ref()
+                        .unwrap()
+                        .update_from_bytes(render_w, render_h, &rgba),
+                    Err(error) => status = error,
+                }
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                slow_frames = if ms > 28.0 { slow_frames + 1 } else { 0 };
+                fast_frames = if ms < 14.0 { fast_frames + 1 } else { 0 };
+                if preview_mode == 0 && slow_frames >= 20 && quality > 1 {
+                    quality -= 1;
+                    slow_frames = 0;
+                }
+                if preview_mode == 0
+                    && fast_frames >= 45
+                    && quality + 1 < levels.len()
+                    && render_w < target_width
+                {
+                    quality += 1;
+                    fast_frames = 0;
                 }
             }
 
-            clear_background(BLACK);
-            let sw = screen_width();
-            let sh = screen_height();
+            clear_background(Color::new(0.030, 0.038, 0.065, 1.0));
             draw_texture_ex(
-                &tex,
-                0.0,
-                0.0,
+                texture.as_ref().unwrap(),
+                (sw - display_w) * 0.5,
+                viewport_top + (viewport_h - display_h) * 0.5,
                 WHITE,
                 DrawTextureParams {
-                    dest_size: Some(vec2(sw, sh)),
+                    dest_size: Some(vec2(display_w, display_h)),
                     ..Default::default()
                 },
             );
 
-            // Minimal HUD overlay
-            draw_rectangle(12.0, 12.0, 440.0, 56.0, Color::new(0.0, 0.0, 0.0, 0.55));
-            draw_text(&pkg_title, 22.0, 34.0, 20.0, WHITE);
-            let mode_str = if live_player.is_some() {
-                "Audio"
-            } else if live_capture.is_some() {
-                "Live Capture"
-            } else {
-                "Silent Preview"
-            };
+            #[cfg(windows)]
+            {
+                let source = if let Some(stream) = &live_capture {
+                    stream.device_name.clone()
+                } else if let Some(path) = &audio_path {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    "Sessiz önizleme".into()
+                };
+                let source = format!("{source}  •  {} FPS  •  {render_w}×{render_h}", get_fps());
+                let quality_label = [
+                    "Kalite: Otomatik",
+                    "Kalite: 360p",
+                    "Kalite: 720p",
+                    "Kalite: 1080p",
+                ];
+                pending = controls.draw(View {
+                    title: &pkg_title,
+                    source: &source,
+                    status: &status,
+                    scenes: &scene_choices,
+                    active_scene: &package_path,
+                    sensitivity,
+                    quality: quality_label[preview_mode],
+                    paused,
+                    capture: live_capture.is_some(),
+                    exporting: export.is_some(),
+                    fullscreen,
+                    audio_clock: live_player
+                        .as_ref()
+                        .map(|player| (player.time_seconds(), player.duration_seconds())),
+                });
+            }
+            #[cfg(not(windows))]
             draw_text(
-                &format!("{} | {} FPS | Sens: {:.1} | Space:Pause F11:Full", mode_str, get_fps(), sensitivity),
-                22.0,
-                56.0,
-                15.0,
-                Color::new(0.75, 0.88, 1.0, 1.0),
+                &format!(
+                    "{pkg_title} | {} FPS | {render_w}x{render_h} | {status}",
+                    get_fps()
+                ),
+                12.0,
+                25.0,
+                17.0,
+                WHITE,
             );
             next_frame().await;
+        }
+        #[cfg(windows)]
+        if let Some(job) = export {
+            job.cancel();
+            let _ = job.worker.join();
         }
     });
 

@@ -4,11 +4,17 @@
 //! `KHR_lights_punctual` lights, node-local emission multipliers, and 3D `particle.ring@1`
 //! effects through the manifest's selected camera with HDR bloom and ACES/Neutral tone mapping.
 
+mod gl;
+
 use std::collections::HashMap;
 use uuid::Uuid;
 use viz_contract::{ClipConfig, ToneMapping};
 use viz_package::{decode_glb_scene, AnimPath, DecodedScene, LightKind, ValidatedPackage};
 use viz_runtime::{DesiredState, NodeState};
+
+// Convert photometric illumination to the scene-linear working scale used by
+// the tone mapper. 1,000 lux maps to 1.0 before surface shading and exposure.
+const LUX_PER_LINEAR_UNIT: f32 = 1000.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RenderConfig {
@@ -187,6 +193,19 @@ fn mat4_transform_point(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let length = dot(v, v).sqrt().max(1e-6);
+    v.map(|value| value / length)
+}
+
 fn mat4_transform_dir(m: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     let v = [
         m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2],
@@ -287,7 +306,10 @@ pub struct HeadlessBackend {
     last_time: f64,
     emitters: Vec<RingEmitter3D>,
     hdr_buf: Vec<[f32; 3]>,
+    scratch_rgba: Vec<u8>,
     depth_buf: Vec<f32>,
+    gpu: Option<gl::GlRenderer>,
+    gpu_init_attempted: bool,
 }
 
 impl HeadlessBackend {
@@ -372,6 +394,391 @@ impl HeadlessBackend {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use viz_package::{load_and_validate_package, LoadOutcome};
+
+    #[test]
+    fn split_raster_rows_match_full_frame() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../contracts/v1/fixtures/energy-ring.viz");
+        let LoadOutcome::Valid(package) = load_and_validate_package(&path) else {
+            panic!("Expected a valid energy ring fixture");
+        };
+        let mut renderer = HeadlessBackend::default();
+        renderer.load_scene(&package).unwrap();
+        let world = renderer.compute_world_transforms();
+        let (width, height) = (192, 108);
+        let mut full = vec![renderer.background_linear; width * height];
+        let mut tiled = full.clone();
+        let mut full_depth = vec![f32::INFINITY; width * height];
+        let mut tiled_depth = full_depth.clone();
+        renderer.rasterize_rows(&world, width, height, 0, &mut full, &mut full_depth);
+        for (tile, (color, depth)) in tiled
+            .chunks_mut(width * 18)
+            .zip(tiled_depth.chunks_mut(width * 18))
+            .enumerate()
+        {
+            renderer.rasterize_rows(&world, width, height, tile * 18, color, depth);
+        }
+        assert!(full_depth.iter().any(|depth| depth.is_finite()));
+        assert_eq!(full, tiled);
+        assert_eq!(full_depth, tiled_depth);
+    }
+}
+
+impl HeadlessBackend {
+    fn rasterize_rows(
+        &self,
+        world: &[[[f32; 4]; 4]],
+        w: usize,
+        h: usize,
+        first_row: usize,
+        hdr: &mut [[f32; 3]],
+        depth_buf: &mut [f32],
+    ) {
+        let last_row = first_row + hdr.len() / w;
+        if let Some(scene) = &self.scene {
+            // Camera view matrix
+            let cam_node_idx = scene.node_by_uuid.get(&self.camera_uuid).copied().unwrap_or(0);
+            let cam_world = world
+                .get(cam_node_idx)
+                .copied()
+                .unwrap_or_else(|| mat4_trs([0.0, 0.0, 5.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            let view = mat4_invert_rigid(&cam_world);
+            let cam = scene
+                .nodes
+                .get(cam_node_idx)
+                .and_then(|n| n.camera_index)
+                .and_then(|ci| scene.cameras.get(ci))
+                .cloned()
+                .unwrap_or_default();
+
+            let aspect = w as f32 / (h as f32).max(1.0);
+            let focal_y = 1.0 / (cam.yfov * 0.5).tan();
+            let focal_x = focal_y / aspect;
+
+            // Gather scene lights (fallback key directional light if none declared)
+            let mut point_lights: Vec<([f32; 3], [f32; 3], f32)> = Vec::new();
+            let mut dir_lights: Vec<([f32; 3], [f32; 3], f32)> = Vec::new();
+            for (ni, node) in scene.nodes.iter().enumerate() {
+                if let Some(li) = node.light_index {
+                    if let Some(light) = scene.lights.get(li) {
+                        let mult = node
+                            .viz_id
+                            .and_then(|id| self.last_desired.nodes.get(&id))
+                            .map(|ns| ns.light_intensity_multiplier)
+                            .unwrap_or(1.0);
+                        let m = world[ni];
+                        let pos = [m[3][0], m[3][1], m[3][2]];
+                        let dir = mat4_transform_dir(&m, [0.0, 0.0, -1.0]);
+                        match light.kind {
+                            LightKind::Directional => dir_lights.push((dir, light.color, light.intensity * mult / LUX_PER_LINEAR_UNIT)),
+                            LightKind::Point | LightKind::Spot => point_lights.push((pos, light.color, light.intensity * mult / LUX_PER_LINEAR_UNIT)),
+                        }
+                    }
+                }
+            }
+            if dir_lights.is_empty() && point_lights.is_empty() {
+                dir_lights.push(([-0.4, -0.7, -0.58], [1.0, 0.98, 0.95], 2.2));
+            }
+
+            let node_states: HashMap<usize, &NodeState> = self
+                .last_desired
+                .nodes
+                .iter()
+                .filter_map(|(id, ns)| scene.node_by_uuid.get(id).map(|&idx| (idx, ns)))
+                .collect();
+
+            // Project & rasterize all 3D mesh primitives
+            for (ni, node) in scene.nodes.iter().enumerate() {
+                let Some(mesh_idx) = node.mesh_index else {
+                    continue;
+                };
+                let Some(prims) = scene.meshes.get(mesh_idx) else {
+                    continue;
+                };
+                let model = world[ni];
+                let em_mult = node_states.get(&ni).map(|ns| ns.emission_multiplier).unwrap_or(1.0);
+
+                for prim in prims {
+                    let mat = prim
+                        .material_index
+                        .and_then(|mi| scene.materials.get(mi))
+                        .cloned()
+                        .unwrap_or_default();
+
+                    for tri in prim.indices.chunks_exact(3) {
+                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+                            continue;
+                        }
+                        let wp0 = mat4_transform_point(&model, prim.positions[i0]);
+                        let wp1 = mat4_transform_point(&model, prim.positions[i1]);
+                        let wp2 = mat4_transform_point(&model, prim.positions[i2]);
+
+                        let vp0 = mat4_transform_point(&view, wp0);
+                        let vp1 = mat4_transform_point(&view, wp1);
+                        let vp2 = mat4_transform_point(&view, wp2);
+
+                        // Camera looks down -Z in glTF
+                        let z0 = -vp0[2];
+                        let z1 = -vp1[2];
+                        let z2 = -vp2[2];
+                        if z0 <= cam.znear || z1 <= cam.znear || z2 <= cam.znear {
+                            continue;
+                        }
+
+                        let proj = |vp: [f32; 3], z: f32| -> [f32; 2] {
+                            let nx = (vp[0] / z) * focal_x;
+                            let ny = (vp[1] / z) * focal_y;
+                            [(nx * 0.5 + 0.5) * w as f32, (0.5 - ny * 0.5) * h as f32]
+                        };
+                        let s0 = proj(vp0, z0);
+                        let s1 = proj(vp1, z1);
+                        let s2 = proj(vp2, z2);
+
+                        let area = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s1[1] - s0[1]) * (s2[0] - s0[0]);
+                        if area.abs() < 1e-4 {
+                            continue;
+                        }
+                        let inv_area = 1.0 / area;
+
+                        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
+                        let max_x = (s0[0].max(s1[0]).max(s2[0]).ceil() as usize).min(w.saturating_sub(1));
+                        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(first_row as f32) as usize;
+                        let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil() as usize).min(last_row - 1);
+
+                        if min_x > max_x || min_y > max_y {
+                            continue;
+                        }
+                        let wn0 = mat4_transform_dir(&model, prim.normals[i0]);
+                        let wn1 = mat4_transform_dir(&model, prim.normals[i1]);
+                        let wn2 = mat4_transform_dir(&model, prim.normals[i2]);
+                        let uv0 = prim.uvs.get(i0).copied().unwrap_or([0.0, 0.0]);
+                        let uv1 = prim.uvs.get(i1).copied().unwrap_or([0.0, 0.0]);
+                        let uv2 = prim.uvs.get(i2).copied().unwrap_or([0.0, 0.0]);
+                        let cam_pos = [cam_world[3][0], cam_world[3][1], cam_world[3][2]];
+                        let base_tex = mat.base_color_texture.and_then(|ti| scene.textures.get(ti));
+                        let em_tex = mat.emissive_texture.and_then(|ti| scene.textures.get(ti));
+                        let mr_tex = mat.metallic_roughness_texture.and_then(|ti| scene.textures.get(ti));
+                        let ao_tex = mat.occlusion_texture.and_then(|ti| scene.textures.get(ti));
+                        let normal_basis = mat.normal_texture.and_then(|ti| {
+                            let tex = scene.textures.get(ti)?;
+                            let du1 = uv1[0] - uv0[0];
+                            let dv1 = uv1[1] - uv0[1];
+                            let du2 = uv2[0] - uv0[0];
+                            let dv2 = uv2[1] - uv0[1];
+                            let det = du1 * dv2 - du2 * dv1;
+                            if det.abs() < 1e-8 {
+                                return None;
+                            }
+                            let tangent = std::array::from_fn(|c| ((wp1[c] - wp0[c]) * dv2 - (wp2[c] - wp0[c]) * dv1) / det);
+                            let bitangent = std::array::from_fn(|c| ((wp2[c] - wp0[c]) * du1 - (wp1[c] - wp0[c]) * du2) / det);
+                            Some((tex, tangent, bitangent))
+                        });
+
+                        let inv_z = [z0.recip(), z1.recip(), z2.recip()];
+
+                        let edges = [(s0, s1), (s1, s2), (s2, s0)].map(|(a, b)| {
+                            let (a, b) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+                            (a, b[1], (b[0] - a[0]) / (b[1] - a[1]))
+                        });
+                        for py in min_y..=max_y {
+                            let fy = py as f32 + 0.5;
+                            let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                            for (start, end, slope) in edges {
+                                if fy >= start[1] && fy < end {
+                                    let x = start[0] + (fy - start[1]) * slope;
+                                    left = left.min(x);
+                                    right = right.max(x);
+                                }
+                            }
+                            if left > right { continue; }
+                            // Keep a conservative pixel on either side for rounding at edges.
+                            let row_min = min_x.max(left.floor() as usize);
+                            let row_max = max_x.min(right.ceil() as usize);
+                            for px in row_min..=row_max {
+                                let fx = px as f32 + 0.5;
+                                let w0 = ((s1[0] - fx) * (s2[1] - fy) - (s1[1] - fy) * (s2[0] - fx)) * inv_area;
+                                let w1 = ((s2[0] - fx) * (s0[1] - fy) - (s2[1] - fy) * (s0[0] - fx)) * inv_area;
+                                let w2 = 1.0 - w0 - w1;
+                                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                                    continue;
+                                }
+                                let depth = (w0 * inv_z[0] + w1 * inv_z[1] + w2 * inv_z[2]).recip();
+                                let w0 = w0 * inv_z[0] * depth;
+                                let w1 = w1 * inv_z[1] * depth;
+                                let w2 = w2 * inv_z[2] * depth;
+                                let pidx = (py - first_row) * w + px;
+                                if depth >= depth_buf[pidx] {
+                                    continue;
+                                }
+                                depth_buf[pidx] = depth;
+
+                                let wp = [
+                                    w0 * wp0[0] + w1 * wp1[0] + w2 * wp2[0],
+                                    w0 * wp0[1] + w1 * wp1[1] + w2 * wp2[1],
+                                    w0 * wp0[2] + w1 * wp1[2] + w2 * wp2[2],
+                                ];
+                                let nrm = [
+                                    w0 * wn0[0] + w1 * wn1[0] + w2 * wn2[0],
+                                    w0 * wn0[1] + w1 * wn1[1] + w2 * wn2[1],
+                                    w0 * wn0[2] + w1 * wn1[2] + w2 * wn2[2],
+                                ];
+                                let nlen = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-6);
+                                let mut n = [nrm[0] / nlen, nrm[1] / nlen, nrm[2] / nlen];
+
+                                let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
+                                let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
+                                if let Some((tex, tangent, bitangent)) = normal_basis {
+                                    let projection = dot(n, tangent);
+                                    let t = normalize(std::array::from_fn(|c| tangent[c] - n[c] * projection));
+                                    let b = cross(n, t);
+                                    let handedness = dot(b, bitangent).signum();
+                                    let [x, y, z, _] = tex.sample_linear(u, v);
+                                    n = normalize(std::array::from_fn(|c| {
+                                        t[c] * (2.0 * x - 1.0) * mat.normal_scale
+                                            + b[c] * (2.0 * y - 1.0) * mat.normal_scale * handedness
+                                            + n[c] * (2.0 * z - 1.0)
+                                    }));
+                                }
+                                let (metallic, roughness) = if let Some(tex) = mr_tex {
+                                    let [_, g, b, _] = tex.sample_linear(u, v);
+                                    (mat.metallic * b, mat.roughness * g)
+                                } else {
+                                    (mat.metallic, mat.roughness)
+                                };
+                                let shininess = (1.0 - roughness.clamp(0.04, 1.0)).powi(2) * 120.0 + 4.0;
+                                let spec_strength = (0.04 + metallic * 0.96) * (1.0 - roughness * 0.7);
+                                let diff_scale = 1.0 - metallic * 0.75;
+                                let ambient = ao_tex.map_or(1.0, |tex| {
+                                    1.0 + mat.occlusion_strength * (tex.sample_linear(u, v)[0] - 1.0)
+                                }) * 0.12;
+                                let mut albedo = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
+                                if let Some(tex) = base_tex {
+                                    let s = tex.sample_srgb_to_linear(u, v);
+                                    albedo[0] *= s[0];
+                                    albedo[1] *= s[1];
+                                    albedo[2] *= s[2];
+                                }
+                                let mut em_col = [mat.emissive[0], mat.emissive[1], mat.emissive[2]];
+                                if let Some(tex) = em_tex {
+                                    let s = tex.sample_srgb_to_linear(u, v);
+                                    em_col[0] *= s[0];
+                                    em_col[1] *= s[1];
+                                    em_col[2] *= s[2];
+                                }
+
+                                let vx = cam_pos[0] - wp[0];
+                                let vy = cam_pos[1] - wp[1];
+                                let vz = cam_pos[2] - wp[2];
+                                let vlen = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-6);
+                                let vdir = [vx / vlen, vy / vlen, vz / vlen];
+
+                                let mut lit = albedo.map(|channel| channel * ambient);
+                                for &(ldir, lcol, lint) in &dir_lights {
+                                    let lx = -ldir[0];
+                                    let ly = -ldir[1];
+                                    let lz = -ldir[2];
+                                    let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
+                                    if ndotl > 0.0 {
+                                        let hx = lx + vdir[0];
+                                        let hy = ly + vdir[1];
+                                        let hz = lz + vdir[2];
+                                        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
+                                        let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
+                                        let spec = ndoth.powf(shininess) * spec_strength;
+                                        for c in 0..3 {
+                                            let spec_tint = if metallic > 0.1 { albedo[c] } else { 1.0 };
+                                            lit[c] += (albedo[c] * diff_scale * ndotl + spec_tint * spec) * lcol[c] * lint;
+                                        }
+                                    }
+                                }
+                                for &(lpos, lcol, lint) in &point_lights {
+                                    let dx = lpos[0] - wp[0];
+                                    let dy = lpos[1] - wp[1];
+                                    let dz = lpos[2] - wp[2];
+                                    let d2 = (dx * dx + dy * dy + dz * dz).max(0.25);
+                                    let d = d2.sqrt();
+                                    let lx = dx / d;
+                                    let ly = dy / d;
+                                    let lz = dz / d;
+                                    let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
+                                    if ndotl > 0.0 {
+                                        let att = lint / d2;
+                                        let hx = lx + vdir[0];
+                                        let hy = ly + vdir[1];
+                                        let hz = lz + vdir[2];
+                                        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
+                                        let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
+                                        let spec = ndoth.powf(shininess) * spec_strength;
+                                        for c in 0..3 {
+                                            let spec_tint = if metallic > 0.1 { albedo[c] } else { 1.0 };
+                                            lit[c] += (albedo[c] * diff_scale * ndotl + spec_tint * spec) * lcol[c] * att;
+                                        }
+                                    }
+                                }
+
+                                hdr[pidx] = [
+                                    lit[0] + em_col[0] * em_mult,
+                                    lit[1] + em_col[1] * em_mult,
+                                    lit[2] + em_col[2] * em_mult,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Project & additive-splat 3D ring particles
+            for emitter in &self.emitters {
+                for p in &emitter.particles {
+                    let vp = mat4_transform_point(&view, p.pos);
+                    let z = -vp[2];
+                    if z <= cam.znear {
+                        continue;
+                    }
+                    let sx = (((vp[0] / z) * focal_x) * 0.5 + 0.5) * w as f32;
+                    let sy = (0.5 - ((vp[1] / z) * focal_y) * 0.5) * h as f32;
+                    let pr = ((emitter.size * focal_y * h as f32 * 0.5 / z).round() as i32).clamp(1, 6);
+                    let life_t = (1.0 - (p.age / p.life)).clamp(0.0, 1.0);
+                    let ix = sx.round() as i32;
+                    let iy = sy.round() as i32;
+                    for oy in -pr..=pr {
+                        let py = iy + oy;
+                        if py < first_row as i32 || py >= last_row as i32 {
+                            continue;
+                        }
+                        for ox in -pr..=pr {
+                            let px = ix + ox;
+                            if px < 0 || px >= w as i32 {
+                                continue;
+                            }
+                            let pidx = (py as usize - first_row) * w + px as usize;
+                            if z > depth_buf[pidx] {
+                                continue;
+                            }
+                            let d2 = (ox * ox + oy * oy) as f32;
+                            let r2 = (pr * pr) as f32;
+                            if d2 <= r2 {
+                                let falloff = (1.0 - d2 / (r2 + 0.1)) * life_t * 2.2;
+                                let dst = &mut hdr[pidx];
+                                dst[0] += emitter.color[0] * falloff;
+                                dst[1] += emitter.color[1] * falloff;
+                                dst[2] += emitter.color[2] * falloff;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+}
+
 impl RendererBackend for HeadlessBackend {
     fn load_scene(&mut self, package: &ValidatedPackage) -> Result<(), String> {
         let m = &package.manifest;
@@ -388,6 +795,14 @@ impl RendererBackend for HeadlessBackend {
         self.bloom_intensity = m.render.bloom.intensity;
         self.last_desired = DesiredState::default();
         self.last_time = 0.0;
+
+        if !self.gpu_init_attempted {
+            self.gpu_init_attempted = true;
+            self.gpu = gl::GlRenderer::try_new();
+        }
+        if let (Some(gpu), Some(scene)) = (&mut self.gpu, &self.scene) {
+            gpu.upload_scene(scene);
+        }
 
         self.emitters.clear();
         let base_seed = (m.controls.seed as u64).max(1);
@@ -467,8 +882,12 @@ impl RendererBackend for HeadlessBackend {
     }
 
     fn render_frame(&mut self) -> Result<(), String> {
-        self.frames_rendered += 1;
-        Ok(())
+        let config = self.config.unwrap_or(RenderConfig { width: 1280, height: 720 });
+        let mut frame = std::mem::take(&mut self.scratch_rgba);
+        frame.resize(config.width as usize * config.height as usize * 4, 0);
+        let result = self.render_rgba(&mut frame);
+        self.scratch_rgba = frame;
+        result
     }
 
     fn render_rgba(&mut self, out: &mut [u8]) -> Result<(), String> {
@@ -476,6 +895,9 @@ impl RendererBackend for HeadlessBackend {
         let w = cfg.width as usize;
         let h = cfg.height as usize;
         let expected = w.saturating_mul(h).saturating_mul(4);
+        if w == 0 || h == 0 {
+            return Err("RENDER_FAILED: frame dimensions must be nonzero.".into());
+        }
         if out.len() < expected {
             return Err(format!("RENDER_FAILED: output buffer too small ({} < {expected}).", out.len()));
         }
@@ -484,13 +906,8 @@ impl RendererBackend for HeadlessBackend {
             self.depth_buf.resize(w * h, f32::INFINITY);
         }
 
-        let bg = self.background_linear;
-        self.hdr_buf.fill(bg);
-        self.depth_buf.fill(f32::INFINITY);
-
         let world = self.compute_world_transforms();
-        if let Some(scene) = &self.scene {
-            // Camera view matrix
+        if let (Some(gpu), Some(scene)) = (&mut self.gpu, &self.scene) {
             let cam_node_idx = scene.node_by_uuid.get(&self.camera_uuid).copied().unwrap_or(0);
             let cam_world = world
                 .get(cam_node_idx)
@@ -504,312 +921,102 @@ impl RendererBackend for HeadlessBackend {
                 .and_then(|ci| scene.cameras.get(ci))
                 .cloned()
                 .unwrap_or_default();
-
-            let aspect = w as f32 / (h as f32).max(1.0);
-            let focal_y = 1.0 / (cam.yfov * 0.5).tan();
-            let focal_x = focal_y / aspect;
-
-            // Gather scene lights (fallback key directional light if none declared)
-            let mut point_lights: Vec<([f32; 3], [f32; 3], f32)> = Vec::new();
-            let mut dir_lights: Vec<([f32; 3], [f32; 3], f32)> = Vec::new();
-            for (ni, node) in scene.nodes.iter().enumerate() {
-                if let Some(li) = node.light_index {
-                    if let Some(light) = scene.lights.get(li) {
-                        let mult = node
-                            .viz_id
-                            .and_then(|id| self.last_desired.nodes.get(&id))
-                            .map(|ns| ns.light_intensity_multiplier)
-                            .unwrap_or(1.0);
-                        let m = world[ni];
-                        let pos = [m[3][0], m[3][1], m[3][2]];
-                        let dir = mat4_transform_dir(&m, [0.0, 0.0, -1.0]);
-                        match light.kind {
-                            LightKind::Directional => dir_lights.push((dir, light.color, light.intensity * mult)),
-                            LightKind::Point | LightKind::Spot => point_lights.push((pos, light.color, light.intensity * mult)),
-                        }
-                    }
+            let mut node_em_mults = HashMap::new();
+            let mut node_light_mults = HashMap::new();
+            for (id, ns) in &self.last_desired.nodes {
+                if let Some(&idx) = scene.node_by_uuid.get(id) {
+                    node_em_mults.insert(idx, ns.emission_multiplier);
+                    node_light_mults.insert(idx, ns.light_intensity_multiplier);
                 }
             }
-            if dir_lights.is_empty() && point_lights.is_empty() {
-                dir_lights.push(([-0.4, -0.7, -0.58], [1.0, 0.98, 0.95], 2.2));
-            }
-
-            let node_states: HashMap<usize, &NodeState> = self
-                .last_desired
-                .nodes
-                .iter()
-                .filter_map(|(id, ns)| scene.node_by_uuid.get(id).map(|&idx| (idx, ns)))
-                .collect();
-
-            // Project & rasterize all 3D mesh primitives
-            for (ni, node) in scene.nodes.iter().enumerate() {
-                let Some(mesh_idx) = node.mesh_index else {
-                    continue;
-                };
-                let Some(prims) = scene.meshes.get(mesh_idx) else {
-                    continue;
-                };
-                let model = world[ni];
-                let em_mult = node_states.get(&ni).map(|ns| ns.emission_multiplier).unwrap_or(1.0);
-
-                for prim in prims {
-                    let mat = prim
-                        .material_index
-                        .and_then(|mi| scene.materials.get(mi))
-                        .cloned()
-                        .unwrap_or_default();
-
-                    for tri in prim.indices.chunks_exact(3) {
-                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                        if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
-                            continue;
-                        }
-                        let wp0 = mat4_transform_point(&model, prim.positions[i0]);
-                        let wp1 = mat4_transform_point(&model, prim.positions[i1]);
-                        let wp2 = mat4_transform_point(&model, prim.positions[i2]);
-
-                        let vp0 = mat4_transform_point(&view, wp0);
-                        let vp1 = mat4_transform_point(&view, wp1);
-                        let vp2 = mat4_transform_point(&view, wp2);
-
-                        // Camera looks down -Z in glTF
-                        let z0 = -vp0[2];
-                        let z1 = -vp1[2];
-                        let z2 = -vp2[2];
-                        if z0 <= cam.znear || z1 <= cam.znear || z2 <= cam.znear {
-                            continue;
-                        }
-
-                        let proj = |vp: [f32; 3], z: f32| -> [f32; 2] {
-                            let nx = (vp[0] / z) * focal_x;
-                            let ny = (vp[1] / z) * focal_y;
-                            [(nx * 0.5 + 0.5) * w as f32, (0.5 - ny * 0.5) * h as f32]
-                        };
-                        let s0 = proj(vp0, z0);
-                        let s1 = proj(vp1, z1);
-                        let s2 = proj(vp2, z2);
-
-                        let area = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s1[1] - s0[1]) * (s2[0] - s0[0]);
-                        if area.abs() < 1e-4 {
-                            continue;
-                        }
-                        let inv_area = 1.0 / area;
-
-                        let wn0 = mat4_transform_dir(&model, prim.normals[i0]);
-                        let wn1 = mat4_transform_dir(&model, prim.normals[i1]);
-                        let wn2 = mat4_transform_dir(&model, prim.normals[i2]);
-                        let uv0 = prim.uvs.get(i0).copied().unwrap_or([0.0, 0.0]);
-                        let uv1 = prim.uvs.get(i1).copied().unwrap_or([0.0, 0.0]);
-                        let uv2 = prim.uvs.get(i2).copied().unwrap_or([0.0, 0.0]);
-                        let cam_pos = [cam_world[3][0], cam_world[3][1], cam_world[3][2]];
-                        let base_tex = mat.base_color_texture.and_then(|ti| scene.textures.get(ti));
-                        let em_tex = mat.emissive_texture.and_then(|ti| scene.textures.get(ti));
-
-                        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
-                        let max_x = (s0[0].max(s1[0]).max(s2[0]).ceil() as usize).min(w.saturating_sub(1));
-                        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
-                        let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil() as usize).min(h.saturating_sub(1));
-
-                        let shininess = (1.0 - mat.roughness.clamp(0.04, 1.0)).powi(2) * 120.0 + 4.0;
-                        let spec_strength = (0.04 + mat.metallic * 0.96) * (1.0 - mat.roughness * 0.7);
-                        let diff_scale = 1.0 - mat.metallic * 0.75;
-
-                        for py in min_y..=max_y {
-                            let fy = py as f32 + 0.5;
-                            for px in min_x..=max_x {
-                                let fx = px as f32 + 0.5;
-                                let w0 = ((s1[0] - fx) * (s2[1] - fy) - (s1[1] - fy) * (s2[0] - fx)) * inv_area;
-                                let w1 = ((s2[0] - fx) * (s0[1] - fy) - (s2[1] - fy) * (s0[0] - fx)) * inv_area;
-                                let w2 = 1.0 - w0 - w1;
-                                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                                    continue;
-                                }
-                                let depth = w0 * z0 + w1 * z1 + w2 * z2;
-                                let pidx = py * w + px;
-                                if depth >= self.depth_buf[pidx] {
-                                    continue;
-                                }
-                                self.depth_buf[pidx] = depth;
-
-                                let wp = [
-                                    w0 * wp0[0] + w1 * wp1[0] + w2 * wp2[0],
-                                    w0 * wp0[1] + w1 * wp1[1] + w2 * wp2[1],
-                                    w0 * wp0[2] + w1 * wp1[2] + w2 * wp2[2],
-                                ];
-                                let nrm = [
-                                    w0 * wn0[0] + w1 * wn1[0] + w2 * wn2[0],
-                                    w0 * wn0[1] + w1 * wn1[1] + w2 * wn2[1],
-                                    w0 * wn0[2] + w1 * wn1[2] + w2 * wn2[2],
-                                ];
-                                let nlen = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-6);
-                                let n = [nrm[0] / nlen, nrm[1] / nlen, nrm[2] / nlen];
-
-                                let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
-                                let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
-                                let mut albedo = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
-                                if let Some(tex) = base_tex {
-                                    let s = tex.sample_srgb_to_linear(u, v);
-                                    albedo[0] *= s[0];
-                                    albedo[1] *= s[1];
-                                    albedo[2] *= s[2];
-                                }
-                                let mut em_col = [mat.emissive[0], mat.emissive[1], mat.emissive[2]];
-                                if let Some(tex) = em_tex {
-                                    let s = tex.sample_srgb_to_linear(u, v);
-                                    em_col[0] *= s[0];
-                                    em_col[1] *= s[1];
-                                    em_col[2] *= s[2];
-                                }
-
-                                let vx = cam_pos[0] - wp[0];
-                                let vy = cam_pos[1] - wp[1];
-                                let vz = cam_pos[2] - wp[2];
-                                let vlen = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-6);
-                                let vdir = [vx / vlen, vy / vlen, vz / vlen];
-
-                                let mut lit = [albedo[0] * 0.12, albedo[1] * 0.12, albedo[2] * 0.12];
-                                for &(ldir, lcol, lint) in &dir_lights {
-                                    let lx = -ldir[0];
-                                    let ly = -ldir[1];
-                                    let lz = -ldir[2];
-                                    let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
-                                    if ndotl > 0.0 {
-                                        let hx = lx + vdir[0];
-                                        let hy = ly + vdir[1];
-                                        let hz = lz + vdir[2];
-                                        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
-                                        let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
-                                        let spec = ndoth.powf(shininess) * spec_strength;
-                                        for c in 0..3 {
-                                            let spec_tint = if mat.metallic > 0.1 { albedo[c] } else { 1.0 };
-                                            lit[c] += (albedo[c] * diff_scale * ndotl + spec_tint * spec) * lcol[c] * lint;
-                                        }
-                                    }
-                                }
-                                for &(lpos, lcol, lint) in &point_lights {
-                                    let dx = lpos[0] - wp[0];
-                                    let dy = lpos[1] - wp[1];
-                                    let dz = lpos[2] - wp[2];
-                                    let d2 = (dx * dx + dy * dy + dz * dz).max(0.25);
-                                    let d = d2.sqrt();
-                                    let lx = dx / d;
-                                    let ly = dy / d;
-                                    let lz = dz / d;
-                                    let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
-                                    if ndotl > 0.0 {
-                                        let att = lint / d2;
-                                        let hx = lx + vdir[0];
-                                        let hy = ly + vdir[1];
-                                        let hz = lz + vdir[2];
-                                        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
-                                        let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
-                                        let spec = ndoth.powf(shininess) * spec_strength;
-                                        for c in 0..3 {
-                                            let spec_tint = if mat.metallic > 0.1 { albedo[c] } else { 1.0 };
-                                            lit[c] += (albedo[c] * diff_scale * ndotl + spec_tint * spec) * lcol[c] * att;
-                                        }
-                                    }
-                                }
-
-                                self.hdr_buf[pidx] = [
-                                    lit[0] + em_col[0] * em_mult,
-                                    lit[1] + em_col[1] * em_mult,
-                                    lit[2] + em_col[2] * em_mult,
-                                ];
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Project & additive-splat 3D ring particles
-            for emitter in &self.emitters {
-                for p in &emitter.particles {
-                    let vp = mat4_transform_point(&view, p.pos);
-                    let z = -vp[2];
-                    if z <= cam.znear {
-                        continue;
-                    }
-                    let sx = (((vp[0] / z) * focal_x) * 0.5 + 0.5) * w as f32;
-                    let sy = (0.5 - ((vp[1] / z) * focal_y) * 0.5) * h as f32;
-                    let pr = ((emitter.size * focal_y * h as f32 * 0.5 / z).round() as i32).clamp(1, 6);
-                    let life_t = (1.0 - (p.age / p.life)).clamp(0.0, 1.0);
-                    let ix = sx.round() as i32;
-                    let iy = sy.round() as i32;
-                    for oy in -pr..=pr {
-                        let py = iy + oy;
-                        if py < 0 || py >= h as i32 {
-                            continue;
-                        }
-                        for ox in -pr..=pr {
-                            let px = ix + ox;
-                            if px < 0 || px >= w as i32 {
-                                continue;
-                            }
-                            let pidx = py as usize * w + px as usize;
-                            if z > self.depth_buf[pidx] {
-                                continue;
-                            }
-                            let d2 = (ox * ox + oy * oy) as f32;
-                            let r2 = (pr * pr) as f32;
-                            if d2 <= r2 {
-                                let falloff = (1.0 - d2 / (r2 + 0.1)) * life_t * 2.2;
-                                let dst = &mut self.hdr_buf[pidx];
-                                dst[0] += emitter.color[0] * falloff;
-                                dst[1] += emitter.color[1] * falloff;
-                                dst[2] += emitter.color[2] * falloff;
-                            }
-                        }
-                    }
-                }
+            let tm = self.tone_mapping.unwrap_or(ToneMapping::AcesFitted);
+            if gpu
+                .render_rgba(
+                    scene,
+                    &world,
+                    cam_world,
+                    view,
+                    cam.yfov,
+                    cam.znear,
+                    cam.zfar,
+                    self.background_linear,
+                    self.exposure_mult,
+                    tm,
+                    self.bloom_enabled,
+                    self.bloom_intensity,
+                    &node_em_mults,
+                    &node_light_mults,
+                    &self.emitters,
+                    cfg.width,
+                    cfg.height,
+                    &mut out[..expected],
+                )
+                .is_ok()
+            {
+                self.frames_rendered += 1;
+                return Ok(());
             }
         }
+        let bg = self.background_linear;
+        self.hdr_buf.fill(bg);
+        self.depth_buf.fill(f32::INFINITY);
 
-        // Optional simple HDR bloom halo on bright pixels (> 1.0)
-        if self.bloom_enabled && self.bloom_intensity > 0.0 {
-            let bi = self.bloom_intensity * 0.25;
-            let src = self.hdr_buf.clone();
-            for y in 1..h.saturating_sub(1) {
-                for x in 1..w.saturating_sub(1) {
-                    let idx = y * w + x;
-                    let mut sum = [0.0_f32; 3];
-                    for (ox, oy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                        let nidx = ((y as isize + oy) as usize) * w + ((x as isize + ox) as usize);
-                        let p = src[nidx];
-                        for c in 0..3 {
-                            if p[c] > 0.85 {
-                                sum[c] += (p[c] - 0.85) * bi;
-                            }
-                        }
-                    }
-                    self.hdr_buf[idx][0] += sum[0];
-                    self.hdr_buf[idx][1] += sum[1];
-                    self.hdr_buf[idx][2] += sum[2];
+        // Raster tiles own disjoint rows. Bloom runs afterwards so it can read
+        // neighboring pixels across tile boundaries.
+        let mut hdr = std::mem::take(&mut self.hdr_buf);
+        let mut depth = std::mem::take(&mut self.depth_buf);
+        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let available = *WORKERS.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(8))
+        });
+        let workers = (w * h / 48_000).clamp(1, available);
+        if workers == 1 {
+            self.rasterize_rows(&world, w, h, 0, &mut hdr, &mut depth);
+        } else {
+            let rows_per_tile = h.div_ceil(workers);
+            let tile_len = rows_per_tile * w;
+            let renderer = &*self;
+            let world = &world;
+            std::thread::scope(|scope| {
+                for (tile, (hdr, depth)) in hdr.chunks_mut(tile_len).zip(depth.chunks_mut(tile_len)).enumerate() {
+                    scope.spawn(move || renderer.rasterize_rows(world, w, h, tile * rows_per_tile, hdr, depth));
                 }
-            }
+            });
         }
+        self.hdr_buf = hdr;
+        self.depth_buf = depth;
 
-        // Exposure -> Tone map -> sRGB RGBA8
+        let bloom = if self.bloom_enabled { self.bloom_intensity * 0.25 } else { 0.0 };
         let tm = self.tone_mapping.unwrap_or(ToneMapping::AcesFitted);
         let exp = self.exposure_mult;
-        for (i, hdr) in self.hdr_buf.iter().enumerate() {
-            let mapped = match tm {
-                ToneMapping::AcesFitted => [
-                    aces_fitted(hdr[0] * exp),
-                    aces_fitted(hdr[1] * exp),
-                    aces_fitted(hdr[2] * exp),
-                ],
-                ToneMapping::Neutral => [
-                    (hdr[0] * exp / (1.0 + hdr[0] * exp)).clamp(0.0, 1.0),
-                    (hdr[1] * exp / (1.0 + hdr[1] * exp)).clamp(0.0, 1.0),
-                    (hdr[2] * exp / (1.0 + hdr[2] * exp)).clamp(0.0, 1.0),
-                ],
+        let encode = |hdr: [f32; 3]| -> [u8; 4] {
+            let map = |value: f32| {
+                let value = value * exp;
+                let mapped = match tm {
+                    ToneMapping::AcesFitted => aces_fitted(value),
+                    ToneMapping::Neutral => (value / (1.0 + value)).clamp(0.0, 1.0),
+                };
+                linear_to_srgb_u8(mapped)
             };
-            let o = i * 4;
-            out[o] = linear_to_srgb_u8(mapped[0]);
-            out[o + 1] = linear_to_srgb_u8(mapped[1]);
-            out[o + 2] = linear_to_srgb_u8(mapped[2]);
-            out[o + 3] = 255;
+            [map(hdr[0]), map(hdr[1]), map(hdr[2]), 255]
+        };
+        let bg_pixel = encode(bg);
+        let bright_background = bg.iter().any(|&c| c > 0.85);
+        for (y, row) in out[..expected].chunks_exact_mut(w * 4).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let idx = y * w + x;
+                let mut color = self.hdr_buf[idx];
+                if bloom > 0.0 && x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                    for neighbor in [idx - 1, idx + 1, idx - w, idx + w] {
+                        let sample = self.hdr_buf[neighbor];
+                        if !bright_background && sample == bg { continue; }
+                        for c in 0..3 {
+                            color[c] += (sample[c] - 0.85).max(0.0) * bloom;
+                        }
+                    }
+                }
+                pixel.copy_from_slice(&if color == bg { bg_pixel } else { encode(color) });
+            }
         }
 
         self.frames_rendered += 1;
@@ -823,5 +1030,8 @@ impl RendererBackend for HeadlessBackend {
         self.emitters.clear();
         self.hdr_buf.clear();
         self.depth_buf.clear();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.unload_scene();
+        }
     }
 }

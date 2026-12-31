@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 pub struct LivePlayer {
     _stream: cpal::Stream,
+    failed: Arc<AtomicBool>,
     sample_rate: u32,
     sample_pos: Arc<AtomicUsize>,
     total_samples: usize,
@@ -13,6 +14,10 @@ pub struct LivePlayer {
 }
 
 impl LivePlayer {
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub fn start_playback(mono_pcm: Vec<f32>, src_rate: u32) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host
@@ -49,6 +54,12 @@ impl LivePlayer {
         let paused_cb = Arc::clone(&paused);
         let pcm_arc = Arc::new(pcm);
 
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_callback = Arc::clone(&failed);
+        let on_error = move |err| {
+            failed_callback.store(true, Ordering::Release);
+            eprintln!("AUDIO_DEVICE_LOST: {err}");
+        };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 &config.into(),
@@ -70,7 +81,7 @@ impl LivePlayer {
                     }
                     pos_cb.store(p, Ordering::Relaxed);
                 },
-                |err| eprintln!("AUDIO_DEVICE_LOST: {err}"),
+                on_error,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_output_stream(
@@ -93,7 +104,7 @@ impl LivePlayer {
                     }
                     pos_cb.store(p, Ordering::Relaxed);
                 },
-                |err| eprintln!("AUDIO_DEVICE_LOST: {err}"),
+                on_error,
                 None,
             ),
             fmt => return Err(format!("AUDIO_DEVICE_LOST: unsupported sample format {fmt:?}")),
@@ -106,6 +117,7 @@ impl LivePlayer {
 
         Ok(Self {
             _stream: stream,
+            failed,
             sample_rate: out_rate,
             sample_pos,
             total_samples,
@@ -141,11 +153,16 @@ pub fn list_capture_devices() -> Vec<String> {
             }
         }
     }
+    #[cfg(windows)]
+    if host.default_output_device().is_some() {
+        names.push("loopback".to_string());
+    }
     names
 }
 
 pub struct LiveCapture {
     _stream: cpal::Stream,
+    failed: Arc<AtomicBool>,
     pub sample_rate: u32,
     pub device_name: String,
     ring: Arc<Vec<std::sync::atomic::AtomicU32>>,
@@ -154,9 +171,20 @@ pub struct LiveCapture {
 }
 
 impl LiveCapture {
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub fn start(device_filter: Option<&str>) -> Result<Self, String> {
         let host = cpal::default_host();
-        let device = if let Some(filter) = device_filter {
+        let loopback = device_filter == Some("loopback");
+        if loopback && !cfg!(windows) {
+            return Err("AUDIO_DEVICE_LOST: loopback requires Windows WASAPI.".into());
+        }
+        let device = if loopback {
+            host.default_output_device()
+                .ok_or("AUDIO_DEVICE_LOST: no default output for WASAPI loopback.")?
+        } else if let Some(filter) = device_filter {
             let mut found = None;
             if let Ok(devs) = host.input_devices() {
                 for d in devs {
@@ -175,8 +203,11 @@ impl LiveCapture {
         };
 
         let device_name = device.name().unwrap_or_else(|_| "input".to_string());
-        let config = device
-            .default_input_config()
+        let config = if loopback {
+            device.default_output_config()
+        } else {
+            device.default_input_config()
+        }
             .map_err(|e| format!("AUDIO_DEVICE_LOST: input config error: {e}"))?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
@@ -192,6 +223,12 @@ impl LiveCapture {
         let ring_cb = Arc::clone(&ring);
         let wp_cb = Arc::clone(&write_pos);
 
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_callback = Arc::clone(&failed);
+        let on_error = move |err| {
+            failed_callback.store(true, Ordering::Release);
+            eprintln!("AUDIO_DEVICE_LOST: {err}");
+        };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config.into(),
@@ -204,7 +241,7 @@ impl LiveCapture {
                     }
                     wp_cb.store(wp, Ordering::Release);
                 },
-                |err| eprintln!("AUDIO_DEVICE_LOST: {err}"),
+                on_error,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_input_stream(
@@ -218,7 +255,7 @@ impl LiveCapture {
                     }
                     wp_cb.store(wp, Ordering::Release);
                 },
-                |err| eprintln!("AUDIO_DEVICE_LOST: {err}"),
+                on_error,
                 None,
             ),
             fmt => return Err(format!("AUDIO_DEVICE_LOST: unsupported input format {fmt:?}")),
@@ -231,6 +268,7 @@ impl LiveCapture {
 
         Ok(Self {
             _stream: stream,
+            failed,
             sample_rate,
             device_name,
             ring,
@@ -247,5 +285,59 @@ impl LiveCapture {
             *dst = f32::from_bits(self.ring[idx].load(Ordering::Relaxed));
         }
         end
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an active default microphone and Windows microphone permission"]
+    fn wasapi_microphone_delivers_samples() {
+        let capture = LiveCapture::start(None).unwrap();
+        let mut samples = [0.0; 64];
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!capture.failed(), "Microphone stream failed");
+            if capture.copy_recent(&mut samples) >= samples.len() as u64 {
+                return;
+            }
+        }
+        panic!("Default microphone did not deliver samples");
+    }
+
+    #[test]
+    #[ignore = "requires an active default WASAPI playback device and plays a quiet test tone"]
+    fn wasapi_loopback_receives_test_tone() {
+        let capture = LiveCapture::start(Some("loopback")).unwrap();
+        let source_rate = 48_000;
+        let signal = (0..source_rate * 2)
+            .map(|sample| {
+                let phase = std::f32::consts::TAU * 997.0 * sample as f32 / source_rate as f32;
+                phase.sin() * 0.025
+            })
+            .collect();
+        let player = LivePlayer::start_playback(signal, source_rate).unwrap();
+        let mut samples = [0.0; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            if capture.copy_recent(&mut samples) < samples.len() as u64 {
+                continue;
+            }
+            let step = std::f64::consts::TAU * 997.0 / f64::from(capture.sample_rate);
+            let (mut sine, mut cosine) = (0.0, 0.0);
+            for (i, sample) in samples.iter().enumerate() {
+                let (s, c) = (step * i as f64).sin_cos();
+                sine += f64::from(*sample) * s;
+                cosine += f64::from(*sample) * c;
+            }
+            if 2.0 * sine.hypot(cosine) / samples.len() as f64 > 0.0005 {
+                return;
+            }
+        }
+        assert!(!capture.failed() && !player.failed(), "WASAPI stream failed");
+        panic!("997 Hz test tone was not measured in WASAPI loopback");
     }
 }
