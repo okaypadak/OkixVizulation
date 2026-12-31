@@ -1,6 +1,5 @@
 //! Interactive live GPU window player with real-time audio playback/capture and minimal HUD.
 
-#[cfg(windows)]
 use crate::player_controls::{scene_paths, Action, Controls, View};
 use macroquad::prelude::*;
 use std::path::PathBuf;
@@ -269,6 +268,133 @@ fn title(session: &RuntimeSession) -> String {
     format!("{} v{}", manifest.title, manifest.revision)
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxRenderThread {
+    tx: std::sync::mpsc::Sender<RenderCmd>,
+    rx: std::sync::mpsc::Receiver<RenderReply>,
+}
+
+#[cfg(target_os = "linux")]
+enum RenderCmd {
+    LoadScene(PathBuf),
+    Resize(RenderConfig),
+    Render {
+        window_kick: bool,
+        pulse: [f32; 4],
+        desired: viz_runtime::DesiredState,
+    },
+    Shutdown,
+}
+
+#[cfg(target_os = "linux")]
+enum RenderReply {
+    Loaded(Result<(String, f32, KickMode, RuntimeSession), String>),
+    Frame(Result<Vec<u8>, String>),
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxRenderThread {
+    fn start(initial_package: PathBuf) -> Result<(Self, RuntimeSession), String> {
+        let (tx, rx_worker) = std::sync::mpsc::channel::<RenderCmd>();
+        let (tx_worker, rx) = std::sync::mpsc::channel::<RenderReply>();
+        std::thread::Builder::new()
+            .name("viz-linux-egl-render".into())
+            .spawn(move || {
+                let mut backend = HeadlessBackend::default();
+                let mut rgba = Vec::new();
+                while let Ok(cmd) = rx_worker.recv() {
+                    match cmd {
+                        RenderCmd::LoadScene(path) => {
+                            let mut next_backend = HeadlessBackend::default();
+                            let reply = match load_scene(&path, &mut next_backend) {
+                                Ok(next) => {
+                                    let t = title(&next);
+                                    let sens = next
+                                        .active_package
+                                        .as_ref()
+                                        .unwrap()
+                                        .manifest
+                                        .controls
+                                        .sensitivity;
+                                    let km = KickMode::from_session(&next);
+                                    backend = next_backend;
+                                    Ok((t, sens, km, next))
+                                }
+                                Err(err) => Err(err),
+                            };
+                            if tx_worker.send(RenderReply::Loaded(reply)).is_err() {
+                                break;
+                            }
+                        }
+                        RenderCmd::Resize(cfg) => {
+                            backend.resize(cfg);
+                            rgba.resize(cfg.width as usize * cfg.height as usize * 4, 0);
+                        }
+                        RenderCmd::Render {
+                            window_kick,
+                            pulse,
+                            desired,
+                        } => {
+                            backend.set_window_kick_enabled(window_kick);
+                            backend.set_audio_pulse(pulse);
+                            backend.apply_frame(&desired);
+                            let reply = backend.render_rgba(&mut rgba).map(|()| rgba.clone());
+                            if tx_worker.send(RenderReply::Frame(reply)).is_err() {
+                                break;
+                            }
+                        }
+                        RenderCmd::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn render thread: {e}"))?;
+
+        let this = Self { tx, rx };
+        let (_, _, _, session) = this.load_scene(initial_package)?;
+        Ok((this, session))
+    }
+
+    fn load_scene(&self, path: PathBuf) -> Result<(String, f32, KickMode, RuntimeSession), String> {
+        self.tx
+            .send(RenderCmd::LoadScene(path))
+            .map_err(|_| "Render thread stopped".to_string())?;
+        match self.rx.recv() {
+            Ok(RenderReply::Loaded(res)) => res,
+            _ => Err("Render thread stopped".to_string()),
+        }
+    }
+
+    fn resize(&self, cfg: RenderConfig) {
+        let _ = self.tx.send(RenderCmd::Resize(cfg));
+    }
+
+    fn render_rgba(
+        &self,
+        window_kick: bool,
+        pulse: [f32; 4],
+        desired: viz_runtime::DesiredState,
+    ) -> Result<Vec<u8>, String> {
+        self.tx
+            .send(RenderCmd::Render {
+                window_kick,
+                pulse,
+                desired,
+            })
+            .map_err(|_| "Render thread stopped".to_string())?;
+        match self.rx.recv() {
+            Ok(RenderReply::Frame(res)) => res,
+            _ => Err("Render thread stopped".to_string()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxRenderThread {
+    fn drop(&mut self) {
+        let _ = self.tx.send(RenderCmd::Shutdown);
+    }
+}
+
 pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
     if [args.width, args.height]
         .iter()
@@ -276,8 +402,14 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
     {
         return Err("Window dimensions must be in 64-4096.".into());
     }
-    let mut backend = HeadlessBackend::default();
-    let mut session = load_scene(&args.package, &mut backend)?;
+    #[cfg(not(target_os = "linux"))]
+    let (mut backend, mut session) = {
+        let mut backend = HeadlessBackend::default();
+        let session = load_scene(&args.package, &mut backend)?;
+        (backend, session)
+    };
+    #[cfg(target_os = "linux")]
+    let (backend, mut session) = LinuxRenderThread::start(args.package.clone())?;
     let (mut live_player, mut features) = if let Some(path) = &args.audio {
         let (player, features) = open_audio(path)?;
         (Some(player), features)
@@ -287,13 +419,13 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
     let mut live_capture = match args.capture_device.as_deref() {
         Some(device) => Some(capture(device)?),
         None => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if args.audio.is_none() {
                 capture("loopback").ok()
             } else {
                 None
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 None
             }
@@ -322,19 +454,11 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
         let mut fast_frames = 0;
         let mut slow_frames = 0;
         let mut status = String::new();
-        #[cfg(not(windows))]
-        let pkg_title = pkg_title;
-        #[cfg(windows)]
         let mut pkg_title = pkg_title;
-        #[cfg(windows)]
         let mut package_path = args.package.canonicalize().unwrap_or(args.package);
-        #[cfg(windows)]
-        let mut scene_choices = scene_paths(&package_path);
-        #[cfg(windows)]
+        let scene_choices = scene_paths(&package_path);
         let mut controls = Controls::new().await;
-        #[cfg(windows)]
         let mut pending = Action::None;
-        #[cfg(windows)]
         let mut audio_path = args.audio;
         #[cfg(windows)]
         let mut export: Option<Export> = None;
@@ -379,7 +503,6 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             {
                 break;
             }
-            #[cfg(windows)]
             let action = std::mem::take(&mut pending);
             #[cfg(windows)]
             {
@@ -533,7 +656,6 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     0.0
                 },
             );
-            #[cfg(windows)]
             let (toggle_pause, toggle_fullscreen, toggle_quality, sensitivity_change) = (
                 toggle_pause || matches!(action, Action::Pause),
                 toggle_fullscreen || matches!(action, Action::Fullscreen),
@@ -544,6 +666,112 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     sensitivity_change
                 },
             );
+            #[cfg(not(windows))]
+            {
+                let requested_capture = match &action {
+                    Action::Capture(device) => Some(device.clone()),
+                    _ if is_key_pressed(KeyCode::F4) => Some("loopback".to_string()),
+                    _ if is_key_pressed(KeyCode::F5) => Some("default".to_string()),
+                    _ => None,
+                };
+                if let Some(dev) = requested_capture {
+                    match capture(&dev) {
+                        Ok(stream) => {
+                            status = format!("Canlı yakalama: {}", stream.device_name);
+                            dsp = Some(DspAnalyzer::new(stream.sample_rate));
+                            live_capture = Some(stream);
+                            live_player = None;
+                            audio_path = None;
+                            features.clear();
+                            last_audio_time = None;
+                        }
+                        Err(err) => status = err,
+                    }
+                }
+                if is_key_pressed(KeyCode::K) || matches!(action, Action::KickMode) {
+                    kick_mode = kick_mode.next();
+                    status = kick_mode.label().to_string();
+                }
+                let clicked_scene = match &action {
+                    Action::Scene(path) if path != &package_path => Some(path.clone()),
+                    _ => None,
+                };
+                let scene_delta: isize =
+                    if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::RightBracket) {
+                        1
+                    } else if is_key_pressed(KeyCode::LeftBracket) {
+                        -1
+                    } else {
+                        0
+                    };
+                let next_path = clicked_scene.or_else(|| {
+                    if scene_delta != 0 && scene_choices.len() > 1 {
+                        let cur = scene_choices
+                            .iter()
+                            .position(|p| p == &package_path)
+                            .unwrap_or(0);
+                        let len = scene_choices.len() as isize;
+                        let next_idx = ((cur as isize + scene_delta).rem_euclid(len)) as usize;
+                        Some(scene_choices[next_idx].clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(next_path) = next_path {
+                    #[cfg(target_os = "linux")]
+                    match backend.load_scene(next_path.clone()) {
+                        Ok((next_title, next_sens, next_km, mut next)) => {
+                            if paused {
+                                next.pause();
+                            }
+                            pkg_title = next_title;
+                            sensitivity = next_sens;
+                            kick_mode = next_km;
+                            session = next;
+                            if render_size.0 != 0 {
+                                backend.resize(RenderConfig {
+                                    width: render_size.0,
+                                    height: render_size.1,
+                                });
+                            }
+                            package_path = next_path;
+                            status = format!("Sahne: {pkg_title}");
+                        }
+                        Err(err) => status = format!("Sahne açılamadı: {err}"),
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let mut next_backend = HeadlessBackend::default();
+                        match load_scene(&next_path, &mut next_backend) {
+                            Ok(mut next) => {
+                                if paused {
+                                    next.pause();
+                                }
+                                pkg_title = title(&next);
+                                sensitivity = next
+                                    .active_package
+                                    .as_ref()
+                                    .unwrap()
+                                    .manifest
+                                    .controls
+                                    .sensitivity;
+                                kick_mode = KickMode::from_session(&next);
+                                session = next;
+                                if render_size.0 != 0 {
+                                    next_backend.resize(RenderConfig {
+                                        width: render_size.0,
+                                        height: render_size.1,
+                                    });
+                                }
+                                backend = next_backend;
+                                package_path = next_path;
+                                status = format!("Sahne: {pkg_title}");
+                            }
+                            Err(err) => status = format!("Sahne açılamadı: {err}"),
+                        }
+                    }
+                }
+            }
             if toggle_pause {
                 paused = !paused;
                 if paused {
@@ -584,7 +812,6 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 }
             }
             if let Some(lp) = &live_player {
-                #[cfg(windows)]
                 if let Action::Seek(t) = action {
                     lp.seek(t);
                     session.seek(t);
@@ -684,15 +911,12 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 .render
                 .preferred_aspect;
             let aspect = ax as f32 / ay as f32;
-            #[cfg(windows)]
             let (viewport_top, viewport_h) = if !fullscreen && sw >= 420.0 && sh >= 240.0 {
                 let top = if sw >= 980.0 { 82.0 } else { 120.0 };
                 (top, (sh - top - 104.0).max(1.0))
             } else {
                 (0.0, sh)
             };
-            #[cfg(not(windows))]
-            let (viewport_top, viewport_h) = (0.0, sh);
             let display_w = sw.min(viewport_h * aspect);
             let display_h = display_w / aspect;
             let target_width = display_w.min(1080.0 * aspect).ceil() as u32;
@@ -715,15 +939,28 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             }
             if let Some(desired) = session.tick(&shaped_feat, if paused { 0.0 } else { dt }) {
                 let started = std::time::Instant::now();
-                backend.set_window_kick_enabled(kick_mode == KickMode::Window);
-                backend.set_audio_pulse(pulse_env);
-                backend.apply_frame(&desired);
-                match backend.render_rgba(&mut rgba) {
-                    Ok(()) => texture
+                #[cfg(target_os = "linux")]
+                let render_res = backend.render_rgba(kick_mode == KickMode::Window, pulse_env, desired);
+                #[cfg(target_os = "linux")]
+                match render_res {
+                    Ok(frame) => texture
                         .as_ref()
                         .unwrap()
-                        .update_from_bytes(render_w, render_h, &rgba),
+                        .update_from_bytes(render_w, render_h, &frame),
                     Err(error) => status = error,
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    backend.set_window_kick_enabled(kick_mode == KickMode::Window);
+                    backend.set_audio_pulse(pulse_env);
+                    backend.apply_frame(&desired);
+                    match backend.render_rgba(&mut rgba) {
+                        Ok(()) => texture
+                            .as_ref()
+                            .unwrap()
+                            .update_from_bytes(render_w, render_h, &rgba),
+                        Err(error) => status = error,
+                    }
                 }
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 slow_frames = if ms > 28.0 { slow_frames + 1 } else { 0 };
@@ -758,7 +995,6 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 },
             );
 
-            #[cfg(windows)]
             if fullscreen {
                 pending = Action::None;
             } else {
@@ -779,6 +1015,10 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     "Kalite: 720p",
                     "Kalite: 1080p",
                 ];
+                #[cfg(windows)]
+                let exporting = export.is_some();
+                #[cfg(not(windows))]
+                let exporting = false;
                 pending = controls.draw(View {
                     title: &pkg_title,
                     source: &source,
@@ -790,25 +1030,12 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     kick_mode: kick_mode.label(),
                     paused,
                     capture: live_capture.is_some(),
-                    exporting: export.is_some(),
+                    exporting,
                     fullscreen,
                     audio_clock: live_player
                         .as_ref()
                         .map(|player| (player.time_seconds(), player.duration_seconds())),
                 });
-            }
-            #[cfg(not(windows))]
-            if !fullscreen {
-                draw_text(
-                    &format!(
-                        "{pkg_title} | {} FPS | {render_w}x{render_h} | {status}",
-                        get_fps()
-                    ),
-                    12.0,
-                    25.0,
-                    17.0,
-                    WHITE,
-                );
             }
             next_frame().await;
         }

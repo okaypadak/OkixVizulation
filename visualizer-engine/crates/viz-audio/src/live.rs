@@ -157,11 +157,51 @@ pub fn list_capture_devices() -> Vec<String> {
     if host.default_output_device().is_some() {
         names.push("loopback".to_string());
     }
+    #[cfg(target_os = "linux")]
+    if linux_has_parec() {
+        names.push("loopback".to_string());
+    }
     names
 }
 
+#[cfg(target_os = "linux")]
+fn linux_has_parec() -> bool {
+    std::process::Command::new("parec")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxMonitorProcess {
+    child: std::process::Child,
+    stop: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxMonitorProcess {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(dead_code)]
+enum CaptureBackend {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "linux")]
+    LinuxMonitor(LinuxMonitorProcess),
+}
+
 pub struct LiveCapture {
-    _stream: cpal::Stream,
+    _backend: CaptureBackend,
     failed: Arc<AtomicBool>,
     pub sample_rate: u32,
     pub device_name: String,
@@ -175,11 +215,134 @@ impl LiveCapture {
         self.failed.load(Ordering::Acquire)
     }
 
+    #[cfg(target_os = "linux")]
+    fn start_linux_loopback() -> Result<Self, String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let sample_rate = 48_000_u32;
+        let cap = 8192usize;
+        let mask = cap - 1;
+        let ring: Arc<Vec<std::sync::atomic::AtomicU32>> = Arc::new(
+            (0..cap)
+                .map(|_| std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()))
+                .collect(),
+        );
+        let write_pos = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut child = Command::new("parec")
+            .args([
+                "--raw",
+                "--format=float32le",
+                "--rate=48000",
+                "--channels=1",
+                "--device=@DEFAULT_MONITOR@",
+                "--latency-msec=20",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("AUDIO_DEVICE_LOST: failed to start parec loopback: {e}"))?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "AUDIO_DEVICE_LOST: parec stdout unavailable.".to_string())?;
+
+        let ring_cb = Arc::clone(&ring);
+        let wp_cb = Arc::clone(&write_pos);
+        let failed_cb = Arc::clone(&failed);
+        let stop_cb = Arc::clone(&stop);
+
+        let reader = std::thread::Builder::new()
+            .name("viz-linux-loopback".into())
+            .spawn(move || {
+                let mut buf = [0u8; 2048];
+                let mut carry = Vec::with_capacity(4);
+                while !stop_cb.load(Ordering::Acquire) {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => {
+                            if !stop_cb.load(Ordering::Acquire) {
+                                failed_cb.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            let mut bytes: &[u8] = &buf[..n];
+                            let mut wp = wp_cb.load(Ordering::Relaxed);
+                            if !carry.is_empty() {
+                                let need = 4 - carry.len();
+                                if bytes.len() >= need {
+                                    carry.extend_from_slice(&bytes[..need]);
+                                    bytes = &bytes[need..];
+                                    let sample = f32::from_le_bytes([
+                                        carry[0], carry[1], carry[2], carry[3],
+                                    ]);
+                                    ring_cb[(wp as usize) & mask]
+                                        .store(sample.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+                                    wp = wp.wrapping_add(1);
+                                    carry.clear();
+                                } else {
+                                    carry.extend_from_slice(bytes);
+                                    continue;
+                                }
+                            }
+                            let chunks = bytes.chunks_exact(4);
+                            let rem = chunks.remainder();
+                            for ch in chunks {
+                                let sample = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                                ring_cb[(wp as usize) & mask]
+                                    .store(sample.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+                                wp = wp.wrapping_add(1);
+                            }
+                            if !rem.is_empty() {
+                                carry.extend_from_slice(rem);
+                            }
+                            wp_cb.store(wp, Ordering::Release);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if !stop_cb.load(Ordering::Acquire) {
+                                failed_cb.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("AUDIO_DEVICE_LOST: failed to spawn loopback reader: {e}")
+            })?;
+
+        Ok(Self {
+            _backend: CaptureBackend::LinuxMonitor(LinuxMonitorProcess {
+                child,
+                stop,
+                reader: Some(reader),
+            }),
+            failed,
+            sample_rate,
+            device_name: "Sistem sesi (PipeWire/PulseAudio)".to_string(),
+            ring,
+            write_pos,
+            mask,
+        })
+    }
+
     pub fn start(device_filter: Option<&str>) -> Result<Self, String> {
         let host = cpal::default_host();
         let loopback = device_filter == Some("loopback");
+        #[cfg(target_os = "linux")]
+        if loopback {
+            return Self::start_linux_loopback();
+        }
         if loopback && !cfg!(windows) {
-            return Err("AUDIO_DEVICE_LOST: loopback requires Windows WASAPI.".into());
+            return Err("AUDIO_DEVICE_LOST: loopback requires Windows WASAPI or Linux PipeWire/PulseAudio.".into());
         }
         let device = if loopback {
             host.default_output_device()
@@ -267,7 +430,7 @@ impl LiveCapture {
             .map_err(|e| format!("AUDIO_DEVICE_LOST: failed to start capture: {e}"))?;
 
         Ok(Self {
-            _stream: stream,
+            _backend: CaptureBackend::Cpal(stream),
             failed,
             sample_rate,
             device_name,

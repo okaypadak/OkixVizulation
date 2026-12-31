@@ -1,4 +1,3 @@
-#[cfg(windows)]
 mod player_controls;
 mod player_window;
 mod video;

@@ -15,6 +15,7 @@ fn media_command(name: &str) -> Command {
     let adjacent = std::env::current_exe().ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(&executable)))
         .filter(|path| path.is_file());
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(configured.or(adjacent).unwrap_or_else(|| executable.into()));
     #[cfg(windows)]
     {

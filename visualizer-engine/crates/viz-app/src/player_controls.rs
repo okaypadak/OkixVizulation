@@ -94,7 +94,22 @@ impl Controls {
             let path = PathBuf::from(root).join("Fonts/segoeui.ttf");
             load_ttf_font(&path.to_string_lossy()).await.ok()
         } else {
-            None
+            let candidates = [
+                "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ];
+            let mut loaded = None;
+            for path in candidates {
+                if Path::new(path).is_file() {
+                    if let Ok(f) = load_ttf_font(path).await {
+                        loaded = Some(f);
+                        break;
+                    }
+                }
+            }
+            loaded
         };
         Self {
             font,

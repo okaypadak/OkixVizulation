@@ -254,6 +254,262 @@ mod win_wgl {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_egl {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+
+    type EglDisplay = *mut c_void;
+    type EglConfig = *mut c_void;
+    type EglContext = *mut c_void;
+    type EglSurface = *mut c_void;
+    type EglNativeDisplayType = *mut c_void;
+    type EglBoolean = c_uint;
+    type EglEnum = c_uint;
+
+    const EGL_DEFAULT_DISPLAY: EglNativeDisplayType = std::ptr::null_mut();
+    const EGL_NO_DISPLAY: EglDisplay = std::ptr::null_mut();
+    const EGL_NO_CONTEXT: EglContext = std::ptr::null_mut();
+    const EGL_NO_SURFACE: EglSurface = std::ptr::null_mut();
+    const EGL_FALSE: EglBoolean = 0;
+
+    const EGL_NONE: c_int = 0x3038;
+    const EGL_RED_SIZE: c_int = 0x3024;
+    const EGL_GREEN_SIZE: c_int = 0x3023;
+    const EGL_BLUE_SIZE: c_int = 0x3022;
+    const EGL_ALPHA_SIZE: c_int = 0x3021;
+    const EGL_DEPTH_SIZE: c_int = 0x3025;
+    const EGL_SURFACE_TYPE: c_int = 0x3033;
+    const EGL_PBUFFER_BIT: c_int = 0x0001;
+    const EGL_RENDERABLE_TYPE: c_int = 0x3040;
+    const EGL_OPENGL_BIT: c_int = 0x0008;
+    const EGL_WIDTH: c_int = 0x3057;
+    const EGL_HEIGHT: c_int = 0x3056;
+    const EGL_DRAW: c_int = 0x3059;
+    const EGL_READ: c_int = 0x305A;
+    const EGL_OPENGL_API: EglEnum = 0x30A2;
+    const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
+    const EGL_CONTEXT_MINOR_VERSION: c_int = 0x30FB;
+    const EGL_CONTEXT_OPENGL_PROFILE_MASK: c_int = 0x30FD;
+    const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: c_int = 0x00000001;
+
+    #[link(name = "EGL")]
+    extern "C" {
+        fn eglGetDisplay(display_id: EglNativeDisplayType) -> EglDisplay;
+        fn eglInitialize(display: EglDisplay, major: *mut c_int, minor: *mut c_int) -> EglBoolean;
+        fn eglBindAPI(api: EglEnum) -> EglBoolean;
+        fn eglChooseConfig(
+            display: EglDisplay,
+            attrib_list: *const c_int,
+            configs: *mut EglConfig,
+            config_size: c_int,
+            num_config: *mut c_int,
+        ) -> EglBoolean;
+        fn eglCreatePbufferSurface(
+            display: EglDisplay,
+            config: EglConfig,
+            attrib_list: *const c_int,
+        ) -> EglSurface;
+        fn eglCreateContext(
+            display: EglDisplay,
+            config: EglConfig,
+            share_context: EglContext,
+            attrib_list: *const c_int,
+        ) -> EglContext;
+        fn eglMakeCurrent(
+            display: EglDisplay,
+            draw: EglSurface,
+            read: EglSurface,
+            ctx: EglContext,
+        ) -> EglBoolean;
+        fn eglDestroyContext(display: EglDisplay, ctx: EglContext) -> EglBoolean;
+        fn eglDestroySurface(display: EglDisplay, surface: EglSurface) -> EglBoolean;
+        fn eglGetCurrentDisplay() -> EglDisplay;
+        fn eglGetCurrentSurface(readdraw: c_int) -> EglSurface;
+        fn eglGetCurrentContext() -> EglContext;
+        fn eglGetProcAddress(procname: *const c_char) -> *const c_void;
+    }
+
+    pub struct ContextGuard {
+        display: EglDisplay,
+        prev_display: EglDisplay,
+        prev_draw: EglSurface,
+        prev_read: EglSurface,
+        prev_ctx: EglContext,
+    }
+
+    impl Drop for ContextGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.prev_display != EGL_NO_DISPLAY {
+                    eglMakeCurrent(
+                        self.prev_display,
+                        self.prev_draw,
+                        self.prev_read,
+                        self.prev_ctx,
+                    );
+                } else {
+                    eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                }
+            }
+        }
+    }
+
+    pub struct OffscreenGl {
+        display: EglDisplay,
+        surface: EglSurface,
+        context: EglContext,
+    }
+
+    unsafe impl Send for OffscreenGl {}
+    unsafe impl Sync for OffscreenGl {}
+
+    impl OffscreenGl {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let prev_display = eglGetCurrentDisplay();
+                let prev_draw = eglGetCurrentSurface(EGL_DRAW);
+                let prev_read = eglGetCurrentSurface(EGL_READ);
+                let prev_ctx = eglGetCurrentContext();
+
+                let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+                if display == EGL_NO_DISPLAY {
+                    eprintln!("EGL: eglGetDisplay returned EGL_NO_DISPLAY");
+                    return None;
+                }
+                let (mut major, mut minor) = (0, 0);
+                if eglInitialize(display, &mut major, &mut minor) == EGL_FALSE {
+                    eprintln!("EGL: eglInitialize failed");
+                    return None;
+                }
+                if eglBindAPI(EGL_OPENGL_API) == EGL_FALSE {
+                    eprintln!("EGL: eglBindAPI(EGL_OPENGL_API) failed");
+                    return None;
+                }
+
+                let config_attribs = [
+                    EGL_SURFACE_TYPE,
+                    EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_BIT,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_ALPHA_SIZE,
+                    8,
+                    EGL_DEPTH_SIZE,
+                    24,
+                    EGL_NONE,
+                ];
+                let mut config: EglConfig = std::ptr::null_mut();
+                let mut num_config: c_int = 0;
+                if eglChooseConfig(
+                    display,
+                    config_attribs.as_ptr(),
+                    &mut config,
+                    1,
+                    &mut num_config,
+                ) == EGL_FALSE
+                    || num_config < 1
+                    || config.is_null()
+                {
+                    eprintln!("EGL: eglChooseConfig failed (num_config={num_config})");
+                    return None;
+                }
+
+                let pbuffer_attribs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+                let surface = eglCreatePbufferSurface(display, config, pbuffer_attribs.as_ptr());
+                if surface == EGL_NO_SURFACE {
+                    eprintln!("EGL: eglCreatePbufferSurface failed");
+                    return None;
+                }
+
+                let ctx_attribs_33 = [
+                    EGL_CONTEXT_MAJOR_VERSION,
+                    3,
+                    EGL_CONTEXT_MINOR_VERSION,
+                    3,
+                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    EGL_NONE,
+                ];
+                let mut context =
+                    eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs_33.as_ptr());
+                if context == EGL_NO_CONTEXT {
+                    let fallback_attribs = [EGL_NONE];
+                    context =
+                        eglCreateContext(display, config, EGL_NO_CONTEXT, fallback_attribs.as_ptr());
+                }
+                if context == EGL_NO_CONTEXT {
+                    eglDestroySurface(display, surface);
+                    return None;
+                }
+
+                if eglMakeCurrent(display, surface, surface, context) == EGL_FALSE {
+                    eglDestroyContext(display, context);
+                    eglDestroySurface(display, surface);
+                    return None;
+                }
+
+                if prev_display != EGL_NO_DISPLAY {
+                    eglMakeCurrent(prev_display, prev_draw, prev_read, prev_ctx);
+                } else {
+                    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                }
+
+                Some(Self {
+                    display,
+                    surface,
+                    context,
+                })
+            }
+        }
+
+        pub fn make_current(&self) -> ContextGuard {
+            unsafe {
+                let prev_display = eglGetCurrentDisplay();
+                let prev_draw = eglGetCurrentSurface(EGL_DRAW);
+                let prev_read = eglGetCurrentSurface(EGL_READ);
+                let prev_ctx = eglGetCurrentContext();
+                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
+                ContextGuard {
+                    display: self.display,
+                    prev_display,
+                    prev_draw,
+                    prev_read,
+                    prev_ctx,
+                }
+            }
+        }
+
+        pub fn load_proc(&self, name: &str) -> *const c_void {
+            let Ok(cstr) = CString::new(name) else {
+                return std::ptr::null();
+            };
+            unsafe { eglGetProcAddress(cstr.as_ptr()) }
+        }
+    }
+
+    impl Drop for OffscreenGl {
+        fn drop(&mut self) {
+            unsafe {
+                if eglGetCurrentContext() == self.context {
+                    eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                }
+                eglDestroyContext(self.display, self.context);
+                eglDestroySurface(self.display, self.surface);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use win_wgl::OffscreenGl;
+#[cfg(target_os = "linux")]
+use linux_egl::OffscreenGl;
+
 const PBR_VS: &str = r#"#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -775,8 +1031,8 @@ struct GlTargets {
 }
 
 pub struct GlRenderer {
-    #[cfg(windows)]
-    _ctx: win_wgl::OffscreenGl,
+    #[cfg(any(windows, target_os = "linux"))]
+    _ctx: OffscreenGl,
     gl: glow::Context,
     pbr_prog: glow::Program,
     particle_prog: glow::Program,
@@ -803,22 +1059,28 @@ impl std::fmt::Debug for GlRenderer {
 }
 
 impl GlRenderer {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn try_new() -> Option<Self> {
-        let offscreen = win_wgl::OffscreenGl::new()?;
+        let offscreen = OffscreenGl::new()?;
         let _guard = offscreen.make_current();
         let gl = unsafe { glow::Context::from_loader_function(|name| offscreen.load_proc(name)) };
         drop(_guard);
-        Self::init(offscreen, gl).ok()
+        match Self::init(offscreen, gl) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("GlRenderer::init failed: {e}");
+                None
+            }
+        }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn try_new() -> Option<Self> {
         None
     }
 
-    #[cfg(windows)]
-    fn init(ctx: win_wgl::OffscreenGl, gl: glow::Context) -> Result<Self, String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn init(ctx: OffscreenGl, gl: glow::Context) -> Result<Self, String> {
         let _guard = ctx.make_current();
         unsafe {
             let pbr_prog = compile_program(&gl, PBR_VS, PBR_FS)?;
@@ -906,7 +1168,7 @@ impl GlRenderer {
     }
 
     pub fn unload_scene(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _guard = self._ctx.make_current();
         unsafe {
             for d in self.scene_draws.drain(..) {
@@ -925,7 +1187,7 @@ impl GlRenderer {
 
     pub fn upload_scene(&mut self, scene: &DecodedScene) {
         self.unload_scene();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _guard = self._ctx.make_current();
         unsafe {
             for mat in &scene.materials {
@@ -1112,7 +1374,7 @@ impl GlRenderer {
         height: u32,
         out: &mut [u8],
     ) -> Result<(), String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _guard = self._ctx.make_current();
         let (w, h) = (width as i32, height as i32);
         self.ensure_targets(w, h);
@@ -1454,7 +1716,7 @@ impl GlRenderer {
 impl Drop for GlRenderer {
     fn drop(&mut self) {
         self.unload_scene();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _guard = self._ctx.make_current();
         self.delete_targets();
         unsafe {
