@@ -27,7 +27,6 @@
 | `visualizer-studio/` | Blender add-on, scene template, packager, validator, and headless export CLI. |
 | `visualizer-engine/` | Standalone Rust workspace (`viz-contract`, `viz-package`, `viz-audio`, `viz-runtime`, `viz-render`, `viz-capture`, `viz-app`). |
 | `docs/` | Architecture guide, ADR, and design guide. |
-| `archive-previews/` | Reference screenshots of archived legacy visualizers. |
 
 ### Quick Start
 
@@ -111,7 +110,6 @@ blender -b --factory-startup scene.blend --python cli/export_scene.py -- --outpu
 | `visualizer-studio/` | Blender eklentisi, sahne şablonu, paketleyici, doğrulayıcı ve başsız dışa aktarma CLI'ı. |
 | `visualizer-engine/` | Bağımsız Rust çalışma alanı (`viz-contract`, `viz-package`, `viz-audio`, `viz-runtime`, `viz-render`, `viz-capture`, `viz-app`). |
 | `docs/` | Mimari kılavuz, karar kayıtları (ADR) ve tasarım rehberi. |
-| `archive-previews/` | Arşivlenen eski görselleştiricilerin referans ekran görüntüleri. |
 
 ### Hızlı Başlangıç
 

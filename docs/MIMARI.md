@@ -16,7 +16,6 @@ Bu belge, projedeki **tek gerçek mimari kılavuzdur**. Tüm yeni geliştirmeler
 | `visualizer-studio/` | Blender 5.3.1 eklentisi, sahne şablonu, paketleyici, doğrulayıcı ve başsız dışa aktarma CLI'ı. |
 | `visualizer-engine/` | **Tek** bağımsız Rust çalışma alanı (`viz-contract`, `viz-package`, `viz-audio`, `viz-runtime`, `viz-render`, `viz-capture`, `viz-app`). |
 | `docs/` | Mimari kılavuz ve karar kayıtları (`ADR-001-renderer-decision.md`). |
-| `archive-previews/` | Kaldırılan eski 31 görselleştiricinin referans ekran görüntüleri (salt arşiv). |
 
 ## 3. Studio ve Engine Sorumluluk Ayrımı
 
