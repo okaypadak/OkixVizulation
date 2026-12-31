@@ -3,6 +3,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct EncoderInfo {
@@ -41,11 +45,9 @@ pub fn probe_encoders() -> EncoderInfo {
         false
     };
 
-    let selected_default = if nvenc_ok {
-        "h264_nvenc".to_string()
-    } else {
-        "libx264".to_string()
-    };
+    // Default to libx264 in auto mode until a GPU render adapter is active;
+    // h264_nvenc remains explicitly selectable via --encoder nvenc when available.
+    let selected_default = "libx264".to_string();
 
     EncoderInfo {
         ffmpeg_available: ffmpeg_ok,
@@ -107,17 +109,20 @@ impl FfmpegPipe {
             }
         };
 
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         let tmp_name = format!(
-            "{}.tmp.mp4",
+            ".{}.{pid}.{seq}.{ts_ms}.tmp.mp4",
             output_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("render")
         );
         let tmp_path = output_path.with_file_name(tmp_name);
-        if tmp_path.exists() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([

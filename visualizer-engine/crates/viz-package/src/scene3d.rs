@@ -4,11 +4,49 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
+pub struct TextureRgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl TextureRgba {
+    /// Sample texture with repeat wrapping and return linear RGB + alpha.
+    #[inline]
+    pub fn sample_srgb_to_linear(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let wu = u.rem_euclid(1.0);
+        let wv = v.rem_euclid(1.0);
+        let x = ((wu * self.width as f32) as u32).min(self.width - 1);
+        let y = ((wv * self.height as f32) as u32).min(self.height - 1);
+        let off = ((y * self.width + x) * 4) as usize;
+        let to_lin = |b: u8| {
+            let s = b as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        [
+            to_lin(self.pixels[off]),
+            to_lin(self.pixels[off + 1]),
+            to_lin(self.pixels[off + 2]),
+            self.pixels[off + 3] as f32 / 255.0,
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Material3D {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    pub base_color_texture: Option<usize>,
+    pub emissive_texture: Option<usize>,
 }
 
 impl Default for Material3D {
@@ -18,6 +56,8 @@ impl Default for Material3D {
             metallic: 0.0,
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
+            base_color_texture: None,
+            emissive_texture: None,
         }
     }
 }
@@ -26,6 +66,7 @@ impl Default for Material3D {
 pub struct Primitive3D {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub material_index: Option<usize>,
 }
@@ -102,6 +143,7 @@ pub struct DecodedScene {
     pub node_by_uuid: HashMap<Uuid, usize>,
     pub meshes: Vec<Vec<Primitive3D>>,
     pub materials: Vec<Material3D>,
+    pub textures: Vec<TextureRgba>,
     pub cameras: Vec<Camera3D>,
     pub lights: Vec<Light3D>,
     pub animations: Vec<AnimationClip3D>,
@@ -334,12 +376,61 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
                 ]
             })
             .unwrap_or([0.0, 0.0, 0.0]);
+        let base_color_texture = pbr
+            .and_then(|p| p.get("baseColorTexture"))
+            .and_then(|t| t.get("index"))
+            .and_then(|v| v.as_u64())
+            .map(|u| u as usize);
+        let emissive_texture = m
+            .get("emissiveTexture")
+            .and_then(|t| t.get("index"))
+            .and_then(|v| v.as_u64())
+            .map(|u| u as usize);
         materials.push(Material3D {
             base_color,
             metallic,
             roughness,
             emissive,
+            base_color_texture,
+            emissive_texture,
         });
+    }
+
+    // Decode embedded GLB images referenced by textures[] (safe bounds, capped at 4096x4096)
+    let images_json = gltf.get("images").and_then(|v| v.as_array());
+    let bvs_json = gltf.get("bufferViews").and_then(|v| v.as_array());
+    let mut textures = Vec::new();
+    for tex in gltf.get("textures").and_then(|v| v.as_array()).into_iter().flatten() {
+        let mut decoded = TextureRgba {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        if let Some(src_idx) = tex.get("source").and_then(|v| v.as_u64()).map(|u| u as usize) {
+            if let Some(img_obj) = images_json.and_then(|a| a.get(src_idx)) {
+                if let Some(bv_idx) = img_obj.get("bufferView").and_then(|v| v.as_u64()).map(|u| u as usize) {
+                    if let Some(bv) = bvs_json.and_then(|a| a.get(bv_idx)) {
+                        let bo = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let bl = bv.get("byteLength").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        if let Some(slice) = bin_bytes.get(bo..bo.saturating_add(bl)) {
+                            if let Ok(img) = image::load_from_memory(slice) {
+                                let w = img.width();
+                                let h = img.height();
+                                if w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+                                    let rgba = img.to_rgba8();
+                                    decoded = TextureRgba {
+                                        width: w,
+                                        height: h,
+                                        pixels: rgba.into_raw(),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        textures.push(decoded);
     }
 
     let mut meshes = Vec::new();
@@ -371,10 +462,22 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
             } else {
                 compute_flat_normals(&positions, &indices)
             };
+            let uvs = if let Some(uv_acc) = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).and_then(|v| v.as_u64()).map(|u| u as usize) {
+                let uf = read_accessor_f32(&gltf, bin_bytes, uv_acc, 2);
+                let parsed: Vec<[f32; 2]> = uf.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+                if parsed.len() == positions.len() {
+                    parsed
+                } else {
+                    vec![[0.0, 0.0]; positions.len()]
+                }
+            } else {
+                vec![[0.0, 0.0]; positions.len()]
+            };
             let material_index = prim.get("material").and_then(|v| v.as_u64()).map(|u| u as usize);
             prims.push(Primitive3D {
                 positions,
                 normals,
+                uvs,
                 indices,
                 material_index,
             });
@@ -557,6 +660,7 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
         node_by_uuid,
         meshes,
         materials,
+        textures,
         cameras,
         lights,
         animations,

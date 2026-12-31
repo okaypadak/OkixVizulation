@@ -24,4 +24,5 @@ rustfft = "6"
 symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "ogg", "pcm", "aac", "isomp4"] }
 cpal = "0.15"
 macroquad = "0.4"
+image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

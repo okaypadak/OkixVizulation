@@ -598,11 +598,21 @@ impl RendererBackend for HeadlessBackend {
                         let wn0 = mat4_transform_dir(&model, prim.normals[i0]);
                         let wn1 = mat4_transform_dir(&model, prim.normals[i1]);
                         let wn2 = mat4_transform_dir(&model, prim.normals[i2]);
+                        let uv0 = prim.uvs.get(i0).copied().unwrap_or([0.0, 0.0]);
+                        let uv1 = prim.uvs.get(i1).copied().unwrap_or([0.0, 0.0]);
+                        let uv2 = prim.uvs.get(i2).copied().unwrap_or([0.0, 0.0]);
+                        let cam_pos = [cam_world[3][0], cam_world[3][1], cam_world[3][2]];
+                        let base_tex = mat.base_color_texture.and_then(|ti| scene.textures.get(ti));
+                        let em_tex = mat.emissive_texture.and_then(|ti| scene.textures.get(ti));
 
                         let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
                         let max_x = (s0[0].max(s1[0]).max(s2[0]).ceil() as usize).min(w.saturating_sub(1));
                         let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
                         let max_y = (s0[1].max(s1[1]).max(s2[1]).ceil() as usize).min(h.saturating_sub(1));
+
+                        let shininess = (1.0 - mat.roughness.clamp(0.04, 1.0)).powi(2) * 120.0 + 4.0;
+                        let spec_strength = (0.04 + mat.metallic * 0.96) * (1.0 - mat.roughness * 0.7);
+                        let diff_scale = 1.0 - mat.metallic * 0.75;
 
                         for py in min_y..=max_y {
                             let fy = py as f32 + 0.5;
@@ -634,17 +644,46 @@ impl RendererBackend for HeadlessBackend {
                                 let nlen = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-6);
                                 let n = [nrm[0] / nlen, nrm[1] / nlen, nrm[2] / nlen];
 
-                                // Ambient + PBR-lite diffuse & emissive
-                                let mut lit = [
-                                    mat.base_color[0] * 0.12,
-                                    mat.base_color[1] * 0.12,
-                                    mat.base_color[2] * 0.12,
-                                ];
-                                let diff_scale = 1.0 - mat.metallic * 0.65;
+                                let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
+                                let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
+                                let mut albedo = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
+                                if let Some(tex) = base_tex {
+                                    let s = tex.sample_srgb_to_linear(u, v);
+                                    albedo[0] *= s[0];
+                                    albedo[1] *= s[1];
+                                    albedo[2] *= s[2];
+                                }
+                                let mut em_col = [mat.emissive[0], mat.emissive[1], mat.emissive[2]];
+                                if let Some(tex) = em_tex {
+                                    let s = tex.sample_srgb_to_linear(u, v);
+                                    em_col[0] *= s[0];
+                                    em_col[1] *= s[1];
+                                    em_col[2] *= s[2];
+                                }
+
+                                let vx = cam_pos[0] - wp[0];
+                                let vy = cam_pos[1] - wp[1];
+                                let vz = cam_pos[2] - wp[2];
+                                let vlen = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-6);
+                                let vdir = [vx / vlen, vy / vlen, vz / vlen];
+
+                                let mut lit = [albedo[0] * 0.12, albedo[1] * 0.12, albedo[2] * 0.12];
                                 for &(ldir, lcol, lint) in &dir_lights {
-                                    let ndotl = (-(n[0] * ldir[0] + n[1] * ldir[1] + n[2] * ldir[2])).max(0.0);
-                                    for c in 0..3 {
-                                        lit[c] += mat.base_color[c] * diff_scale * lcol[c] * lint * ndotl;
+                                    let lx = -ldir[0];
+                                    let ly = -ldir[1];
+                                    let lz = -ldir[2];
+                                    let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
+                                    if ndotl > 0.0 {
+                                        let hx = lx + vdir[0];
+                                        let hy = ly + vdir[1];
+                                        let hz = lz + vdir[2];
+                                        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
+                                        let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
+                                        let spec = ndoth.powf(shininess) * spec_strength;
+                                        for c in 0..3 {
+                                            let spec_tint = if mat.metallic > 0.1 { albedo[c] } else { 1.0 };
+                                            lit[c] += (albedo[c] * diff_scale * ndotl + spec_tint * spec) * lcol[c] * lint;
+                                        }
                                     }
                                 }
                                 for &(lpos, lcol, lint) in &point_lights {
@@ -653,17 +692,29 @@ impl RendererBackend for HeadlessBackend {
                                     let dz = lpos[2] - wp[2];
                                     let d2 = (dx * dx + dy * dy + dz * dz).max(0.25);
                                     let d = d2.sqrt();
-                                    let ndotl = ((n[0] * dx + n[1] * dy + n[2] * dz) / d).max(0.0);
-                                    let att = lint / d2;
-                                    for c in 0..3 {
-                                        lit[c] += mat.base_color[c] * diff_scale * lcol[c] * att * ndotl;
+                                    let lx = dx / d;
+                                    let ly = dy / d;
+                                    let lz = dz / d;
+                                    let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
+                                    if ndotl > 0.0 {
+                                        let att = lint / d2;
+                                        let hx = lx + vdir[0];
+                                        let hy = ly + vdir[1];
+                                        let hz = lz + vdir[2];
+                                        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
+                                        let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
+                                        let spec = ndoth.powf(shininess) * spec_strength;
+                                        for c in 0..3 {
+                                            let spec_tint = if mat.metallic > 0.1 { albedo[c] } else { 1.0 };
+                                            lit[c] += (albedo[c] * diff_scale * ndotl + spec_tint * spec) * lcol[c] * att;
+                                        }
                                     }
                                 }
 
                                 self.hdr_buf[pidx] = [
-                                    lit[0] + mat.emissive[0] * em_mult,
-                                    lit[1] + mat.emissive[1] * em_mult,
-                                    lit[2] + mat.emissive[2] * em_mult,
+                                    lit[0] + em_col[0] * em_mult,
+                                    lit[1] + em_col[1] * em_mult,
+                                    lit[2] + em_col[2] * em_mult,
                                 ];
                             }
                         }
