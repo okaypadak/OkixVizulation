@@ -270,7 +270,9 @@ void main() {
     vec4 wp = uModel * vec4(aPos, 1.0);
     vWorldPos = wp.xyz;
     mat3 m3 = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz);
-    vWorldNormal = normalize(m3 * aNormal);
+    vec3 nRaw = m3 * aNormal;
+    float nLen = length(nRaw);
+    vWorldNormal = (nLen > 1e-6) ? (nRaw / nLen) : vec3(0.0, 1.0, 0.0);
     vUv = aUv;
     gl_Position = uViewProj * wp;
 }
@@ -321,18 +323,34 @@ float geometrySmith(float nDotV, float nDotL, float roughness) {
     return geometrySchlickGGX(nDotV, roughness) * geometrySchlickGGX(nDotL, roughness);
 }
 
+vec3 safePow(vec3 base, float exp) {
+    return pow(max(base, vec3(1e-5)), vec3(exp));
+}
+
+float safePowF(float base, float exp) {
+    return pow(max(base, 1e-5), exp);
+}
+
+vec3 safeColor(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) {
+        return vec3(0.0);
+    }
+    return clamp(c, vec3(0.0), vec3(64.0));
+}
+
 vec3 fresnelSchlick(float cosTheta, vec3 F0) {
-    return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    return F0 + (vec3(1.0) - F0) * safePowF(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
 vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
-    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * safePowF(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
 // Procedural HDR studio / sci-fi environment for crisp metallic reflections
 vec3 sampleEnv(vec3 dir, float roughness) {
-    vec3 d = normalize(dir);
-    float sharp = pow(1.0 - clamp(roughness, 0.0, 1.0), 2.5);
+    float dl = length(dir);
+    vec3 d = (dl > 1e-6) ? (dir / dl) : vec3(0.0, 1.0, 0.0);
+    float sharp = safePowF(1.0 - clamp(roughness, 0.0, 0.999), 2.5);
     float up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
 
     vec3 col = mix(vec3(0.016, 0.028, 0.052), vec3(0.09, 0.16, 0.28), up);
@@ -373,7 +391,8 @@ vec3 perturbNormal(vec3 n, vec3 wp, vec2 uv, vec3 mapN, float scale) {
 }
 
 void main() {
-    vec3 n = normalize(vWorldNormal);
+    float nLen = length(vWorldNormal);
+    vec3 n = (nLen > 1e-6) ? (vWorldNormal / nLen) : vec3(0.0, 1.0, 0.0);
     if (!gl_FrontFacing) {
         n = -n;
     }
@@ -444,9 +463,9 @@ void main() {
     vec3 kdIbl = (vec3(1.0) - fIbl) * (1.0 - metallic);
     vec3 ambient = (kdIbl * albedo * sampleEnv(n, 0.92) + fIbl * sampleEnv(r, roughness) * clamp(1.0 - roughness * 0.45, 0.25, 1.0)) * ao;
 
-    float rim = pow(1.0 - nDotV, 4.0) * 0.09 * (1.0 - roughness * 0.5);
+    float rim = safePowF(clamp(1.0 - nDotV, 0.0, 1.0), 4.0) * 0.09 * (1.0 - roughness * 0.5);
     vec3 color = lo + ambient + vec3(0.25, 0.58, 0.95) * rim + em;
-    FragColor = vec4(color, 1.0);
+    FragColor = vec4(safeColor(color), 1.0);
 }
 "#;
 
@@ -482,7 +501,7 @@ out vec4 FragColor;
 void main() {
     float d2 = dot(vLocalUv, vLocalUv);
     if (d2 > 1.0) discard;
-    float falloff = pow(1.0 - d2, 1.8) * vColorLife.w;
+    float falloff = pow(max(1.0 - d2, 1e-5), 1.8) * vColorLife.w;
     FragColor = vec4(vColorLife.rgb * falloff, 1.0);
 }
 "#;
@@ -505,6 +524,8 @@ out vec4 FragColor;
 
 void main() {
     vec3 c = texture(uSrc, vUv).rgb;
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    c = clamp(c, vec3(0.0), vec3(64.0));
     float luma = max(c.r, max(c.g, c.b));
     float knee = 0.5;
     float soft = clamp(luma - uThreshold + knee, 0.0, 2.0 * knee);
@@ -529,7 +550,8 @@ void main() {
     acc += texture(uSrc, vUv - uStep * 3.0).rgb * 0.054054;
     acc += texture(uSrc, vUv + uStep * 4.0).rgb * 0.016216;
     acc += texture(uSrc, vUv - uStep * 4.0).rgb * 0.016216;
-    FragColor = vec4(acc, 1.0);
+    if (any(isnan(acc)) || any(isinf(acc))) acc = vec3(0.0);
+    FragColor = vec4(clamp(acc, vec3(0.0), vec3(64.0)), 1.0);
 }
 "#;
 
@@ -551,15 +573,18 @@ vec3 acesFitted(vec3 x) {
 vec3 linearToSrgb(vec3 v) {
     vec3 c = clamp(v, vec3(0.0), vec3(1.0));
     vec3 low = c * 12.92;
-    vec3 high = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    vec3 high = 1.055 * pow(max(c, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055;
     return mix(high, low, step(c, vec3(0.0031308)));
 }
 
 void main() {
     vec3 col = texture(uScene, vUv).rgb;
+    if (any(isnan(col)) || any(isinf(col))) col = vec3(0.0);
     if (uBloomEnabled != 0) {
         vec3 bt = texture(uBloomTight, vUv).rgb;
         vec3 bw = texture(uBloomWide, vUv).rgb;
+        if (any(isnan(bt)) || any(isinf(bt))) bt = vec3(0.0);
+        if (any(isnan(bw)) || any(isinf(bw))) bw = vec3(0.0);
         col += (bt * 0.45 + bw * 0.55) * uBloomIntensity;
     }
     col *= uExposure;
