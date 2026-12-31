@@ -14,6 +14,7 @@ pub enum Action {
     Fullscreen,
     Pause,
     Quality,
+    KickMode,
     Sensitivity(f32),
     Seek(f64),
 }
@@ -73,6 +74,7 @@ pub struct View<'a> {
     pub active_scene: &'a Path,
     pub sensitivity: f32,
     pub quality: &'a str,
+    pub kick_mode: &'a str,
     pub paused: bool,
     pub capture: bool,
     pub exporting: bool,
@@ -247,6 +249,14 @@ impl Controls {
             action = Action::Quality;
         }
         if self.button(
+            Rect::new(232.0, footer + 11.0, 112.0, 28.0),
+            view.kick_mode,
+            view.kick_mode != "Kick: Kapalı",
+            allowed,
+        ) {
+            action = Action::KickMode;
+        }
+        if self.button(
             Rect::new(w - 150.0, footer + 11.0, 29.0, 28.0),
             "-",
             false,
@@ -273,15 +283,15 @@ impl Controls {
             if let Some((time, duration)) = view.audio_clock {
                 tempo_bar(
                     self,
-                    Rect::new(244.0, footer + 8.0, w - 430.0, 31.0),
+                    Rect::new(356.0, footer + 8.0, (w - 542.0).max(40.0), 31.0),
                     time,
                     duration,
                     allowed,
                     &mut action,
                 );
             } else {
-                let status: String = view.status.chars().take(76).collect();
-                self.text(&status, 244.0, footer + 30.0, 13, MUTED);
+                let status: String = view.status.chars().take(64).collect();
+                self.text(&status, 356.0, footer + 30.0, 13, MUTED);
             }
         }
         self.text("3D", 24.0, footer + 71.0, 14, ACCENT);

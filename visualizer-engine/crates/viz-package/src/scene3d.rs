@@ -42,12 +42,31 @@ impl TextureRgba {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlipbookConfig {
+    pub cols: u32,
+    pub rows: u32,
+    pub fps: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Material3D {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub additive: bool,
+    pub unlit: bool,
+    pub flipbook: Option<FlipbookConfig>,
     pub base_color_texture: Option<usize>,
     pub emissive_texture: Option<usize>,
     pub metallic_roughness_texture: Option<usize>,
@@ -64,6 +83,11 @@ impl Default for Material3D {
             metallic: 1.0,
             roughness: 1.0,
             emissive: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            additive: false,
+            unlit: false,
+            flipbook: None,
             base_color_texture: None,
             emissive_texture: None,
             metallic_roughness_texture: None,
@@ -404,11 +428,40 @@ pub fn decode_glb_scene(data: &[u8]) -> Result<DecodedScene, String> {
         };
         let occlusion = m.get("occlusionTexture");
         let normal = m.get("normalTexture");
+        let alpha_mode = match m.get("alphaMode").and_then(|v| v.as_str()) {
+            Some("MASK") => AlphaMode::Mask,
+            Some("BLEND") => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        };
+        let alpha_cutoff = m.get("alphaCutoff").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+        let extras = m.get("extras");
+        let flipbook = extras.and_then(|e| e.get("viz_flipbook")).and_then(|fb| {
+            let cols = fb.get("cols")?.as_u64()? as u32;
+            let rows = fb.get("rows")?.as_u64()? as u32;
+            let fps = fb.get("fps").and_then(|v| v.as_f64()).unwrap_or(24.0) as f32;
+            if cols > 0 && rows > 0 {
+                Some(FlipbookConfig { cols, rows, fps: fps.max(0.1) })
+            } else {
+                None
+            }
+        });
+        let additive = extras
+            .and_then(|e| e.get("viz_additive").or_else(|| e.get("viz_flipbook").and_then(|f| f.get("additive"))))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let unlit = m.get("extensions").and_then(|e| e.get("KHR_materials_unlit")).is_some()
+            || extras.and_then(|e| e.get("viz_unlit")).and_then(|v| v.as_bool()).unwrap_or(false)
+            || additive;
         materials.push(Material3D {
             base_color,
             metallic,
             roughness,
             emissive,
+            alpha_mode,
+            alpha_cutoff,
+            additive,
+            unlit,
+            flipbook,
             base_color_texture,
             emissive_texture,
             metallic_roughness_texture: texture_index(pbr.and_then(|p| p.get("metallicRoughnessTexture"))),

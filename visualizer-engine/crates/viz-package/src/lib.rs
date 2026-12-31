@@ -2,7 +2,7 @@
 
 pub mod scene3d;
 
-pub use scene3d::{decode_glb_scene, AnimPath, DecodedScene, LightKind, TextureRgba};
+pub use scene3d::{decode_glb_scene, AlphaMode, AnimPath, DecodedScene, FlipbookConfig, LightKind, TextureRgba};
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};

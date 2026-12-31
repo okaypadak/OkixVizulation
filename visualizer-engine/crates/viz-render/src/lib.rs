@@ -311,6 +311,7 @@ pub struct HeadlessBackend {
     gpu: Option<gl::GlRenderer>,
     gpu_init_attempted: bool,
     audio_pulse: [f32; 4],
+    window_kick_enabled: bool,
 }
 
 impl HeadlessBackend {
@@ -318,6 +319,11 @@ impl HeadlessBackend {
     /// for dynamic camera breathing, emissive headroom and bloom flare.
     pub fn set_audio_pulse(&mut self, pulse: [f32; 4]) {
         self.audio_pulse = pulse.map(|v| v.clamp(0.0, 2.0));
+    }
+
+    /// Enable or disable window/camera kick effects (FOV punch and kick bloom surge).
+    pub fn set_window_kick_enabled(&mut self, enabled: bool) {
+        self.window_kick_enabled = enabled;
     }
 }
 
@@ -957,6 +963,8 @@ impl RendererBackend for HeadlessBackend {
                     &node_light_mults,
                     &self.emitters,
                     self.audio_pulse,
+                    self.window_kick_enabled,
+                    self.last_desired.time_seconds as f32,
                     cfg.width,
                     cfg.height,
                     &mut out[..expected],

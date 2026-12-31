@@ -12,7 +12,7 @@ use glow::HasContext;
 use std::collections::HashMap;
 use std::ffi::CString;
 use viz_contract::ToneMapping;
-use viz_package::{DecodedScene, LightKind, TextureRgba};
+use viz_package::{AlphaMode, DecodedScene, LightKind, TextureRgba};
 
 use crate::{mat4_mul, mat4_transform_dir, RingEmitter3D, LUX_PER_LINEAR_UNIT};
 
@@ -295,6 +295,11 @@ uniform float uRoughness;
 uniform float uOcclusionStrength;
 uniform float uNormalScale;
 uniform int uFlags; // 1=base, 2=em, 4=mr, 8=ao, 16=normal
+uniform float uTime;
+uniform vec4 uFlipbook; // x=cols, y=rows, z=fps, w=enabled (>0.5)
+uniform int uUnlit;
+uniform int uAlphaMode; // 0=opaque, 1=mask, 2=blend
+uniform float uAlphaCutoff;
 
 uniform sampler2D uBaseTex;
 uniform sampler2D uEmTex;
@@ -390,9 +395,30 @@ vec3 perturbNormal(vec3 n, vec3 wp, vec2 uv, vec3 mapN, float scale) {
     return normalize(tangent * mn.x + bitangent * mn.y + n * mn.z);
 }
 
+vec4 sampleFlipbook(sampler2D tex, vec2 uv) {
+    if (uFlipbook.w < 0.5) {
+        return texture(tex, uv);
+    }
+    float cols = max(uFlipbook.x, 1.0);
+    float rows = max(uFlipbook.y, 1.0);
+    float total = cols * rows;
+    float f = mod(max(uTime, 0.0) * uFlipbook.z, total);
+    float i0 = floor(f);
+    float i1 = mod(i0 + 1.0, total);
+    float blend = fract(f);
+    vec2 cell = clamp(uv, vec2(0.003), vec2(0.997));
+    vec2 tile = vec2(1.0 / cols, 1.0 / rows);
+    vec2 uv0 = (vec2(mod(i0, cols), floor(i0 / cols)) + cell) * tile;
+    vec2 uv1 = (vec2(mod(i1, cols), floor(i1 / cols)) + cell) * tile;
+    return mix(texture(tex, uv0), texture(tex, uv1), blend);
+}
+
 void main() {
+    vec3 n = vec3(0.0, 1.0, 0.0);
     float nLen = length(vWorldNormal);
-    vec3 n = (nLen > 1e-6) ? (vWorldNormal / nLen) : vec3(0.0, 1.0, 0.0);
+    if (nLen > 1e-6) {
+        n = vWorldNormal / nLen;
+    }
     if (!gl_FrontFacing) {
         n = -n;
     }
@@ -401,9 +427,32 @@ void main() {
         n = perturbNormal(n, vWorldPos, vUv, mn, uNormalScale);
     }
 
-    vec3 albedo = uBaseColor.rgb;
+    vec4 baseSample = vec4(1.0);
     if ((uFlags & 1) != 0) {
-        albedo *= texture(uBaseTex, vUv).rgb;
+        baseSample = sampleFlipbook(uBaseTex, vUv);
+    }
+    vec3 albedo = uBaseColor.rgb * baseSample.rgb;
+    float alpha = clamp(uBaseColor.a * baseSample.a, 0.0, 1.0);
+    if (uAlphaMode == 1 && alpha < uAlphaCutoff) {
+        discard;
+    }
+
+    vec3 em = uEmissive;
+    if ((uFlags & 2) != 0) {
+        vec4 emSample = sampleFlipbook(uEmTex, vUv);
+        em *= emSample.rgb;
+        if ((uFlags & 1) == 0) {
+            alpha *= emSample.a;
+        }
+    }
+
+    if (uUnlit != 0) {
+        vec3 col = safeColor(albedo + em);
+        if (uAlphaMode == 2 && alpha <= 0.002 && max(col.r, max(col.g, col.b)) <= 0.002) {
+            discard;
+        }
+        FragColor = vec4(col, alpha);
+        return;
     }
 
     float metallic = clamp(uMetallic, 0.0, 1.0);
@@ -418,11 +467,6 @@ void main() {
     if ((uFlags & 8) != 0) {
         float aoS = texture(uAoTex, vUv).r;
         ao = 1.0 + uOcclusionStrength * (aoS - 1.0);
-    }
-
-    vec3 em = uEmissive;
-    if ((uFlags & 2) != 0) {
-        em *= texture(uEmTex, vUv).rgb;
     }
 
     vec3 v = normalize(uCamPos - vWorldPos);
@@ -465,7 +509,7 @@ void main() {
 
     float rim = safePowF(clamp(1.0 - nDotV, 0.0, 1.0), 4.0) * 0.09 * (1.0 - roughness * 0.5);
     vec3 color = lo + ambient + vec3(0.25, 0.58, 0.95) * rim + em;
-    FragColor = vec4(safeColor(color), 1.0);
+    FragColor = vec4(safeColor(color), alpha);
 }
 "#;
 
@@ -1062,6 +1106,8 @@ impl GlRenderer {
         node_light_mults: &HashMap<usize, f32>,
         emitters: &[RingEmitter3D],
         audio_pulse: [f32; 4],
+        window_kick_enabled: bool,
+        time_seconds: f32,
         width: u32,
         height: u32,
         out: &mut [u8],
@@ -1073,7 +1119,11 @@ impl GlRenderer {
         let t = self.targets.as_mut().unwrap();
 
         let [pulse_bass, pulse_kick, pulse_rms, pulse_high] = audio_pulse;
-        let fov_zoom = 1.0 - (pulse_bass * 0.055 + pulse_kick * 0.075).clamp(0.0, 0.16);
+        let fov_zoom = if window_kick_enabled {
+            1.0 - (pulse_bass * 0.055 + pulse_kick * 0.075).clamp(0.0, 0.16)
+        } else {
+            1.0
+        };
         let dynamic_fov = (yfov * fov_zoom).clamp(0.25, 2.2);
         let aspect = width as f32 / height.max(1) as f32;
         let proj = mat4_perspective(dynamic_fov, aspect, znear.max(0.01), zfar.max(znear + 1.0));
@@ -1148,8 +1198,33 @@ impl GlRenderer {
             let u_ao = gl.get_uniform_location(self.pbr_prog, "uOcclusionStrength");
             let u_ns = gl.get_uniform_location(self.pbr_prog, "uNormalScale");
             let u_flags = gl.get_uniform_location(self.pbr_prog, "uFlags");
+            let u_time = gl.get_uniform_location(self.pbr_prog, "uTime");
+            let u_flipbook = gl.get_uniform_location(self.pbr_prog, "uFlipbook");
+            let u_unlit = gl.get_uniform_location(self.pbr_prog, "uUnlit");
+            let u_alpha_mode = gl.get_uniform_location(self.pbr_prog, "uAlphaMode");
+            let u_alpha_cut = gl.get_uniform_location(self.pbr_prog, "uAlphaCutoff");
+            gl.uniform_1_f32(u_time.as_ref(), time_seconds);
 
+            let mut opaque_draws = Vec::with_capacity(self.scene_draws.len());
+            let mut blend_draws: Vec<(f32, &GlMeshDraw)> = Vec::new();
             for draw in &self.scene_draws {
+                let mat = draw
+                    .material_index
+                    .and_then(|mi| scene.materials.get(mi));
+                let is_blended = mat.is_some_and(|m| m.additive || m.alpha_mode == AlphaMode::Blend);
+                if is_blended {
+                    let mw = world.get(draw.node_idx).copied().unwrap_or(world[0]);
+                    let wp = [mw[3][0], mw[3][1], mw[3][2]];
+                    let view_z = view[0][2] * wp[0] + view[1][2] * wp[1] + view[2][2] * wp[2] + view[3][2];
+                    blend_draws.push((view_z, draw));
+                } else {
+                    opaque_draws.push(draw);
+                }
+            }
+            // Sort blended/additive meshes back-to-front (more negative view_z = further away)
+            blend_draws.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let emit_draw = |draw: &GlMeshDraw| {
                 let model = flatten_m4(world.get(draw.node_idx).copied().unwrap_or(world[0]));
                 let em_mult = node_em_mults.get(&draw.node_idx).copied().unwrap_or(1.0);
                 let mat = draw
@@ -1180,7 +1255,8 @@ impl GlRenderer {
 
                 gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &model);
                 gl.uniform_4_f32(u_base.as_ref(), mat.base_color[0], mat.base_color[1], mat.base_color[2], mat.base_color[3]);
-                let em_scale = 0.68 + pulse_rms * 0.65 + pulse_kick * 0.75 + pulse_bass * 0.40;
+                let em_kick = if window_kick_enabled { pulse_kick * 0.75 } else { 0.0 };
+                let em_scale = 0.68 + pulse_rms * 0.65 + em_kick + pulse_bass * 0.40;
                 gl.uniform_3_f32(
                     u_em.as_ref(),
                     mat.emissive[0] * em_mult * em_scale,
@@ -1192,9 +1268,47 @@ impl GlRenderer {
                 gl.uniform_1_f32(u_ao.as_ref(), mat.occlusion_strength);
                 gl.uniform_1_f32(u_ns.as_ref(), mat.normal_scale);
                 gl.uniform_1_i32(u_flags.as_ref(), flags);
+                if let Some(fb) = mat.flipbook {
+                    gl.uniform_4_f32(u_flipbook.as_ref(), fb.cols as f32, fb.rows as f32, fb.fps, 1.0);
+                } else {
+                    gl.uniform_4_f32(u_flipbook.as_ref(), 1.0, 1.0, 1.0, 0.0);
+                }
+                gl.uniform_1_i32(u_unlit.as_ref(), if mat.unlit { 1 } else { 0 });
+                let am = match mat.alpha_mode {
+                    AlphaMode::Opaque => 0,
+                    AlphaMode::Mask => 1,
+                    AlphaMode::Blend => 2,
+                };
+                gl.uniform_1_i32(u_alpha_mode.as_ref(), am);
+                gl.uniform_1_f32(u_alpha_cut.as_ref(), mat.alpha_cutoff);
 
                 gl.bind_vertex_array(Some(draw.vao));
                 gl.draw_elements(glow::TRIANGLES, draw.index_count, glow::UNSIGNED_INT, 0);
+            };
+
+            // Pass 1: Opaque & alpha-mask meshes (full depth write)
+            for draw in opaque_draws {
+                emit_draw(draw);
+            }
+
+            // Pass 2: Transparent & additive VFX meshes (sorted back-to-front, depth write OFF)
+            if !blend_draws.is_empty() {
+                gl.depth_mask(false);
+                gl.enable(glow::BLEND);
+                for (_, draw) in blend_draws {
+                    let is_add = draw
+                        .material_index
+                        .and_then(|mi| scene.materials.get(mi))
+                        .is_some_and(|m| m.additive);
+                    if is_add {
+                        gl.blend_func(glow::ONE, glow::ONE);
+                    } else {
+                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    }
+                    emit_draw(draw);
+                }
+                gl.disable(glow::BLEND);
+                gl.depth_mask(true);
             }
 
             // Additive GPU ring particles
@@ -1250,7 +1364,12 @@ impl GlRenderer {
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.hdr_tex));
                 if let Some(loc) = gl.get_uniform_location(self.bright_prog, "uThreshold") {
-                    gl.uniform_1_f32(Some(&loc), (1.15 - pulse_kick * 0.35).max(0.55));
+                    let thr = if window_kick_enabled {
+                        (1.15 - pulse_kick * 0.35).max(0.55)
+                    } else {
+                        1.15
+                    };
+                    gl.uniform_1_f32(Some(&loc), thr);
                 }
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
@@ -1295,11 +1414,19 @@ impl GlRenderer {
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(t.bq_a_tex));
             if let Some(loc) = gl.get_uniform_location(self.composite_prog, "uExposure") {
-                let dyn_exp = exposure_mult * (0.95 + pulse_rms * 0.25 + pulse_kick * 0.30);
+                let dyn_exp = if window_kick_enabled {
+                    exposure_mult * (0.95 + pulse_rms * 0.25 + pulse_kick * 0.30)
+                } else {
+                    exposure_mult * (0.95 + pulse_rms * 0.22)
+                };
                 gl.uniform_1_f32(Some(&loc), dyn_exp);
             }
             if let Some(loc) = gl.get_uniform_location(self.composite_prog, "uBloomIntensity") {
-                let dyn_bloom = bloom_intensity.max(0.0) * (0.25 + pulse_bass * 1.1 + pulse_kick * 1.6 + pulse_high * 0.6);
+                let dyn_bloom = if window_kick_enabled {
+                    bloom_intensity.max(0.0) * (0.25 + pulse_bass * 1.1 + pulse_kick * 1.6 + pulse_high * 0.6)
+                } else {
+                    bloom_intensity.max(0.0) * (0.25 + pulse_bass * 0.8 + pulse_high * 0.45)
+                };
                 gl.uniform_1_f32(Some(&loc), dyn_bloom);
             }
             if let Some(loc) = gl.get_uniform_location(self.composite_prog, "uBloomEnabled") {

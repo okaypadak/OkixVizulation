@@ -215,6 +215,55 @@ mod win_fullscreen {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KickMode {
+    Window,
+    Object,
+    Off,
+}
+
+impl KickMode {
+    fn from_session(session: &RuntimeSession) -> Self {
+        let Some(pkg) = session.active_package.as_ref() else {
+            return Self::Off;
+        };
+        let cam_id = pkg.manifest.render.camera;
+        let has_cam_kick = pkg.manifest.bindings.iter().any(|b| {
+            b.input == viz_contract::AudioInput::Kick
+                && matches!(&b.target, viz_contract::BindingTarget::Node { node, .. } if *node == cam_id)
+        });
+        if has_cam_kick {
+            return Self::Window;
+        }
+        let has_any_kick = pkg
+            .manifest
+            .bindings
+            .iter()
+            .any(|b| b.input == viz_contract::AudioInput::Kick);
+        if has_any_kick {
+            Self::Object
+        } else {
+            Self::Off
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Window => Self::Object,
+            Self::Object => Self::Off,
+            Self::Off => Self::Window,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Window => "Kick: Pencere",
+            Self::Object => "Kick: Nesne",
+            Self::Off => "Kick: Kapalı",
+        }
+    }
+}
+
 fn title(session: &RuntimeSession) -> String {
     let manifest = &session.active_package.as_ref().unwrap().manifest;
     format!("{} v{}", manifest.title, manifest.revision)
@@ -306,6 +355,8 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
         let mut total_t = 0.0_f64;
         let mut last_audio_time = None;
         let mut pulse_env = [0.0_f32; 4];
+        let mut kick_hold = 0.0_f32;
+        let mut kick_mode = KickMode::from_session(&session);
 
         loop {
             if is_key_pressed(KeyCode::Escape) {
@@ -370,6 +421,8 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                                 });
                             }
                             backend = next_backend;
+                            kick_mode = KickMode::from_session(&session);
+                            kick_hold = 0.0;
                             package_path = path.canonicalize().unwrap_or(path);
                             scene_choices = scene_paths(&package_path);
                             status.clear();
@@ -520,6 +573,10 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 fast_frames = 0;
                 slow_frames = 0;
             }
+            #[cfg(windows)]
+            if matches!(action, Action::KickMode) {
+                kick_mode = kick_mode.next();
+            }
             if sensitivity_change != 0.0 {
                 sensitivity = (sensitivity + sensitivity_change).clamp(0.0, 4.0);
                 if let Some(ev) = &mut session.evaluator {
@@ -587,7 +644,16 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                 shaped_feat.bands[4] = shape(feat.bands[4], 0.05, 0.48, 0.76);
                 shaped_feat.bands[5] = shape(feat.bands[5], 0.04, 0.42, 0.74);
                 shaped_feat.rms = shape(feat.rms, 0.05, 0.55, 0.82);
-                shaped_feat.kick = (feat.kick * sensitivity * 1.85).clamp(0.0, 1.0);
+                if feat.kick > 0.5 {
+                    kick_hold = 1.0;
+                } else {
+                    kick_hold = (kick_hold - dt * 5.5).max(0.0);
+                }
+                shaped_feat.kick = if kick_mode == KickMode::Off {
+                    0.0
+                } else {
+                    (kick_hold * sensitivity).clamp(0.0, 1.0)
+                };
                 shaped_feat.onset = (feat.onset * sensitivity * 1.65).clamp(0.0, 1.0);
             }
             let target_pulse = if has_audio {
@@ -649,6 +715,7 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
             }
             if let Some(desired) = session.tick(&shaped_feat, if paused { 0.0 } else { dt }) {
                 let started = std::time::Instant::now();
+                backend.set_window_kick_enabled(kick_mode == KickMode::Window);
                 backend.set_audio_pulse(pulse_env);
                 backend.apply_frame(&desired);
                 match backend.render_rgba(&mut rgba) {
@@ -720,6 +787,7 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     active_scene: &package_path,
                     sensitivity,
                     quality: quality_label[preview_mode],
+                    kick_mode: kick_mode.label(),
                     paused,
                     capture: live_capture.is_some(),
                     exporting: export.is_some(),
