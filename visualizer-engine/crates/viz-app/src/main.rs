@@ -16,7 +16,7 @@ use viz_render::{HeadlessBackend, RenderConfig, RendererBackend};
 use viz_runtime::RuntimeSession;
 
 #[derive(Parser)]
-#[command(name = "visualizer-engine", version, about = "VPF v1.0 standalone visualizer engine")]
+#[command(name = "visualizer-engine", version, about = "OkixVizulation — VPF v1.0 standalone visualizer engine")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

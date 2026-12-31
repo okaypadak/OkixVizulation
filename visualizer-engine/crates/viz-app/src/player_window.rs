@@ -50,7 +50,7 @@ fn capture(device: &str) -> Result<LiveCapture, String> {
 #[cfg(windows)]
 pub fn pick_package() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .add_filter("Visualizer package", &["viz"])
+        .add_filter("OkixVizulation package", &["viz"])
         .pick_file()
 }
 
@@ -302,7 +302,7 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
     let pkg_title = title(&session);
 
     let conf = Conf {
-        window_title: format!("Visualizer Engine — {pkg_title}"),
+        window_title: format!("OkixVizulation — {pkg_title}"),
         window_width: args.width as i32,
         window_height: args.height as i32,
         window_resizable: true,
@@ -479,7 +479,7 @@ pub fn run_live_window(args: LiveWindowArgs) -> Result<(), String> {
                     if let Some(audio) = &audio_path {
                         if let Some(output) = rfd::FileDialog::new()
                             .add_filter("MP4 video", &["mp4"])
-                            .set_file_name("visualizer.mp4")
+                            .set_file_name("okixvizulation.mp4")
                             .save_file()
                         {
                             let output = output.with_extension("mp4");

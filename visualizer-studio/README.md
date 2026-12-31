@@ -1,4 +1,4 @@
-# Visualizer Studio
+# OkixVizulation Studio
 
 Independent Python/Blender authoring, packaging, and validation toolchain for **Visualizer Package Format (VPF) v1.0** `.viz` packages.
 

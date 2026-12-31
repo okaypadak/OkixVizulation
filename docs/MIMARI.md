@@ -1,4 +1,4 @@
-# Visualizer Mimari ve Ürün Şartnamesi (Tek Motor — VPF v1.0)
+# OkixVizulation Mimari ve Ürün Şartnamesi (Tek Motor — VPF v1.0)
 
 Bu belge, projedeki **tek gerçek mimari kılavuzdur**. Tüm yeni geliştirmeler, eklentiler ve görselleştirici tasarımları bu belgeye uygun olarak yapılır.
 

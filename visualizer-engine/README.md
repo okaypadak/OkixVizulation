@@ -1,4 +1,4 @@
-# Visualizer Engine
+# OkixVizulation Engine
 
 Single standalone Rust runtime and CLI for **Visualizer Package Format (VPF) v1.0** `.viz` packages.
 

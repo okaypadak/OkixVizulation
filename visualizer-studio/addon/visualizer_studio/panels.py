@@ -1,4 +1,4 @@
-"""Blender N-panel UI for Visualizer Studio."""
+"""Blender N-panel UI for OkixVizulation Studio."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ except ImportError:
 
 if _HAS_BPY:
     class VIZ_PT_MainPanel(Panel):
-        bl_label = "Visualizer Studio"
+        bl_label = "OkixVizulation Studio"
         bl_idname = "VIZ_PT_main_panel"
         bl_space_type = "VIEW_3D"
         bl_region_type = "UI"
-        bl_category = "Visualizer Studio"
+        bl_category = "OkixVizulation Studio"
 
         def draw(self, context) -> None:
             layout = self.layout

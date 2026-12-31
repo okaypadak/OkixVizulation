@@ -1,12 +1,12 @@
-"""Visualizer Studio Blender Add-on entry point (N-panel -> Visualizer Studio)."""
+"""OkixVizulation Studio Blender Add-on entry point (N-panel -> OkixVizulation Studio)."""
 
 bl_info = {
-    "name": "Visualizer Studio",
-    "author": "Visualizer Studio",
+    "name": "OkixVizulation Studio",
+    "author": "OkixVizulation",
     "version": (1, 0, 0),
     "blender": (4, 0, 0),
-    "location": "View3D > Sidebar > Visualizer Studio",
-    "description": "Author, validate, and export VPF v1.0 .viz packages for Visualizer Engine",
+    "location": "View3D > Sidebar > OkixVizulation Studio",
+    "description": "Author, validate, and export VPF v1.0 .viz packages for OkixVizulation Engine",
     "category": "Import-Export",
 }
 
